@@ -12,6 +12,12 @@ The free tier masks secrets, and company, product, project, and person names lis
 
 Inline image, document, and file blocks are withheld by default and replaced with a short text note. A remote `http` or `https` image URL is left in place. See [Binary content](#binary-content).
 
+## Similar tools
+
+[AgentVeil](https://github.com/vurakit/agentveil) and [runveil](https://github.com/dawnn07/runveil) also sit between a coding agent and the model API. AgentVeil masks personal data and checks prompts for injection, and its vault is in Redis. runveil intercepts TLS through a local CA and can block or warn per rule. A [paid team plan](https://runveil-cloud.vercel.app/) includes central policy.
+
+SymVeil masks secrets, IP addresses, and internal hostnames, and restores them in the reply. Setup is a base URL, with no CA or Redis. The notes above were checked on 2026-11-09. Full comparison: [symveil.dev/compare/symveil-vs-agentveil-runveil](https://symveil.dev/compare/symveil-vs-agentveil-runveil/).
+
 ## What it masks
 
 Builtin rules, always on:
