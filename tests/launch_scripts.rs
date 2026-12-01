@@ -145,7 +145,7 @@ fn assert_no_token(captured: &Captured) {
 fn install_fakes(dir: &Path) {
     write_exe(
         &dir.join("claude"),
-        "#!/bin/sh\nset -eu\nout=${CAPTURE:?}\nmkdir -p \"${out}\"\nprintf '%s\\n' \"$@\" > \"${out}/args\"\nprintf '%s\\n' \"${ANTHROPIC_BASE_URL:-}\" > \"${out}/anthropic_base\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}\" > \"${out}/traffic\"\nprintf '%s\\n' \"${ENABLE_CLAUDEAI_MCP_SERVERS:-}\" > \"${out}/mcp\"\nprintf '%s\\n' \"${DISABLE_TELEMETRY:-}\" > \"${out}/telemetry\"\nprintf '%s\\n' \"${DISABLE_ERROR_REPORTING:-}\" > \"${out}/errors\"\nprintf '%s\\n' \"${DISABLE_AUTOUPDATER:-}\" > \"${out}/updater\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL:-}\" > \"${out}/marketplace\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_ARTIFACT:-}\" > \"${out}/artifact\"\nif [ -n \"${ANTHROPIC_API_KEY+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/api_key\"\nif [ -n \"${ANTHROPIC_AUTH_TOKEN+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/auth_token\"\nif [ -n \"${CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/discovery\"\n",
+        "#!/bin/sh\nset -eu\nout=${CAPTURE:?}\nmkdir -p \"${out}\"\nprintf '%s\\n' \"$@\" > \"${out}/args\"\nprintf '%s\\n' \"${ANTHROPIC_BASE_URL:-}\" > \"${out}/anthropic_base\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}\" > \"${out}/traffic\"\nprintf '%s\\n' \"${ENABLE_CLAUDEAI_MCP_SERVERS:-}\" > \"${out}/mcp\"\nprintf '%s\\n' \"${DISABLE_TELEMETRY:-}\" > \"${out}/telemetry\"\nprintf '%s\\n' \"${DISABLE_ERROR_REPORTING:-}\" > \"${out}/errors\"\nprintf '%s\\n' \"${DISABLE_AUTOUPDATER:-}\" > \"${out}/updater\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL:-}\" > \"${out}/marketplace\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_ARTIFACT:-}\" > \"${out}/artifact\"\nif [ -n \"${ANTHROPIC_API_KEY+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/api_key\"\nif [ -n \"${ANTHROPIC_AUTH_TOKEN+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/auth_token\"\nif [ -n \"${CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/discovery\"\nif [ -n \"${CLAUDE_CODE_AUTO_MODE_SERVER+x}\" ]; then printf '%s\\n' \"${CLAUDE_CODE_AUTO_MODE_SERVER}\"; else printf '%s\\n' unset; fi > \"${out}/auto_mode\"\n",
     );
     write_exe(
         &dir.join("grok"),
@@ -1464,7 +1464,8 @@ fn run_up(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Captured {
         .env_remove("SYMVEIL_STATE")
         .env_remove("SYMVEIL_PROXY")
         .env_remove("SYMVEIL_BIN")
-        .env_remove("SYMVEIL_PORT");
+        .env_remove("SYMVEIL_PORT")
+        .env_remove("CLAUDE_CODE_AUTO_MODE_SERVER");
     for (key, value) in envs {
         cmd.env(key, value);
     }
@@ -1661,6 +1662,8 @@ fn up_starts_the_proxy_and_claude_then_stops_it() {
     assert!(args.contains("--print"), "{args}");
     let base = std::fs::read_to_string(capture.join("anthropic_base")).unwrap();
     assert_eq!(base, format!("http://127.0.0.1:{port}\n"));
+    let auto_mode = std::fs::read_to_string(capture.join("auto_mode")).unwrap();
+    assert_eq!(auto_mode, "0\n", "{auto_mode}");
     let log = std::fs::read_to_string(state.join("proxy.log")).unwrap();
     assert!(log.contains("https://api.anthropic.com"), "{log}");
     assert!(log.contains("https://api.openai.com"), "{log}");
@@ -1694,6 +1697,12 @@ fn up_summarizes_request_statuses_and_redactions() {
     let capture = temp_dir("up-sum-capture");
     let home = temp_dir("up-sum-home");
     std::fs::write(state.join("keywords.txt"), format!("{TERM}\n")).unwrap();
+    // A previous run's line is already in the log. This run must not count it.
+    std::fs::write(
+        state.join("proxy.log"),
+        "2026-12-01T00:00:00.000000Z  INFO proxied method=POST path=/v1/messages redactions=9 binaries=0 streaming=false status=500 request_encoding=\"identity\"\n",
+    )
+    .unwrap();
     install_fakes(&capture);
     let fake = capture.join("symveil");
     write_exe(
@@ -1708,11 +1717,18 @@ if len(sys.argv) > 1 and sys.argv[1] == "check":
 port = 8787
 if "--port" in sys.argv:
     port = int(sys.argv[sys.argv.index("--port") + 1])
+# The real subscriber line, from tracing_subscriber::fmt with the target
+# hidden: timestamp, level, the message word proxied, then key=value fields.
+# request_encoding is Debug-formatted, so the value is quoted.
 sys.stdout.write(
-    "INFO method=POST path=/v1/messages redactions=4 binaries=0 streaming=true status=200 request_encoding=identity proxied\n"
+    '2026-12-01T00:00:01.000000Z  INFO proxied method=POST path=/v1/messages redactions=4 binaries=0 streaming=true status=200 request_encoding="identity"\n'
 )
 sys.stdout.write(
-    "INFO method=POST path=/v1/messages redactions=1 binaries=0 streaming=false status=400 request_encoding=identity proxied\n"
+    "2026-12-01T00:00:02.000000Z  WARN path=/v1/messages many redactions in one request\n"
+)
+sys.stdout.write("POST /v1/messages redactions=7 status=200\n")
+sys.stdout.write(
+    '2026-12-01T00:00:03.000000Z  INFO proxied method=POST path=/v1/messages redactions=1 binaries=0 streaming=false status=400 request_encoding="identity"\n'
 )
 sys.stdout.flush()
 
@@ -1741,6 +1757,7 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             ("SYMVEIL_PORT", &port),
             ("HOME", home.to_str().unwrap()),
             ("CAPTURE", capture.to_str().unwrap()),
+            ("CLAUDE_CODE_AUTO_MODE_SERVER", "1"),
             (
                 "PATH",
                 &format!(
@@ -1765,6 +1782,35 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
     assert_term_hidden(&captured.stdout);
     assert_term_hidden(&captured.stderr);
     assert!(!log.contains("echo_me"), "{log}");
+    let auto_mode = std::fs::read_to_string(capture.join("auto_mode")).unwrap();
+    assert_eq!(auto_mode, "1\n", "{auto_mode}");
+    let port = free_port().to_string();
+    let kept = run_up(
+        &project,
+        &[],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", fake.to_str().unwrap()),
+            ("SYMVEIL_PORT", &port),
+            ("HOME", home.to_str().unwrap()),
+            ("CAPTURE", capture.to_str().unwrap()),
+            ("CLAUDE_CODE_AUTO_MODE_SERVER", ""),
+            (
+                "PATH",
+                &format!(
+                    "{}:{}",
+                    capture.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            ),
+        ],
+    );
+    assert_eq!(kept.status, 0, "stderr:\n{}", kept.stderr);
+    let auto_mode = std::fs::read_to_string(capture.join("auto_mode")).unwrap();
+    assert_eq!(
+        auto_mode, "\n",
+        "an empty explicit value was replaced: {auto_mode:?}"
+    );
     let _ = std::fs::remove_dir_all(&project);
     let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&capture);

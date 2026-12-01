@@ -44,6 +44,8 @@ Grok Build sends `content-encoding: zstd` unless `GROK_REQUEST_COMPRESSION=0`. S
 
 ## 2. Claude Code
 
+Claude Code 2.1.333 server-side auto-mode review sends action verdicts in the response stream. Those verdicts are altered or dropped through the proxy, and auto mode then breaks. Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` before starting Claude when you use auto mode. `scripts/symveil-up` sets that when the variable is unset and leaves an explicit value, including empty, alone.
+
 `scripts/symveil-claude` checks `GET /health` and exits without starting Claude Code when the proxy is down. It unsets `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` so the claude.ai subscription login is the credential, sets `ANTHROPIC_BASE_URL` to the proxy origin with no `/v1` suffix, turns off nonessential traffic, telemetry, error reporting, auto-updates, claude.ai MCP connectors, and artifact publishing, and passes `--strict-mcp-config`. The default origin is `http://127.0.0.1:8787`. `SYMVEIL_PORT`, `SYMVEIL_HOST`, and `SYMVEIL_PROXY` change it. `SYMVEIL_PROXY` is the origin, with no `/v1` suffix. The script does not print API keys or tokens. In Claude Code, `/status` should show that base URL and a claude.ai login method, not an API key line.
 
 ```bash

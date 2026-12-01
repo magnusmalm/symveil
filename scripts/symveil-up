@@ -7,6 +7,12 @@
 #        scripts/symveil-up DIR [claude args...]
 # The proxy listens on 127.0.0.1:8787 unless SYMVEIL_PORT is set.
 # SYMVEIL_BIN overrides the release binary (tests).
+#
+# Claude Code 2.1.333 server-side auto-mode review sends action verdicts in
+# the response stream. Those verdicts are altered or dropped when they pass
+# through the proxy, and auto mode then breaks. When
+# CLAUDE_CODE_AUTO_MODE_SERVER is unset, this script sets it to 0 before
+# starting Claude. An explicit value, including an empty one, is left as it is.
 set -eu
 
 die() {
@@ -112,6 +118,13 @@ fi
 log=$state/proxy.log
 : >> "$log"
 chmod 600 "$log" || true
+# Only this run's lines. The file is append-only across runs.
+log_start=$(wc -c < "$log" | tr -d ' ')
+case $log_start in
+  ''|*[!0-9]*)
+    log_start=0
+    ;;
+esac
 
 proxy_pid=
 proxy_started=0
@@ -132,8 +145,17 @@ cleanup() {
 # Invoked from on_exit. ShellCheck does not treat trap as a call.
 # shellcheck disable=SC2317,SC2329
 summarize() {
-  awk '
-    $0 ~ /method=/ && $0 ~ /path=\/v1\// && $0 ~ / proxied$/ {
+  # tracing_subscriber::fmt (full, target hidden) writes one line:
+  #   <timestamp> INFO proxied method=POST path=/v1/messages redactions=N
+  #   binaries=N streaming=true status=200 request_encoding="identity"
+  # The message is the bare word proxied, then key=value fields. It is not
+  # at the end of the line. request_encoding is Debug-formatted, so its
+  # value is quoted; status and redactions are bare numbers.
+  start=$((log_start + 1))
+  tail -c "+${start}" "$log" | awk '
+    $0 ~ /(^|[[:space:]])proxied([[:space:]]|$)/ &&
+      $0 ~ /(^|[[:space:]])method=/ &&
+      $0 ~ /(^|[[:space:]])path=\/v1\// {
       requests++
       n = split($0, fields, " ")
       for (i = 1; i <= n; i++) {
@@ -175,7 +197,7 @@ summarize() {
       }
       printf "symveil-up: requests=%d statuses=%s redactions=%d\n", requests + 0, text, redactions + 0
     }
-  ' "$log"
+  '
 }
 
 # Invoked from the EXIT trap. ShellCheck does not treat trap as a call.
@@ -230,6 +252,11 @@ proxy_started=1
 export SYMVEIL_HOST=127.0.0.1
 export SYMVEIL_PORT="$port"
 unset SYMVEIL_PROXY || true
+# Server-side auto-mode review in Claude Code 2.1.333 rides the response
+# stream. Leave an explicit value alone, including empty.
+if [ -z "${CLAUDE_CODE_AUTO_MODE_SERVER+x}" ]; then
+  export CLAUDE_CODE_AUTO_MODE_SERVER=0
+fi
 set +e
 "$script_dir/symveil-claude" --disallowed-tools "WebFetch,WebSearch" "$@"
 claude_status=$?
