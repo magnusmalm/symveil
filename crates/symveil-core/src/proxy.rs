@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 use crate::audit::AuditLog;
 use crate::config::Action;
 use crate::redact::{self, Engine};
-use crate::stream::{ByteRestorer, SseRestorer};
+use crate::stream::SseRestorer;
 
 /// Cap for the on-wire request body and for a decoded request body.
 /// A compressed body can be small on the wire and still be refused when the
@@ -164,7 +164,14 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
         let mut engine = state.engine.lock().unwrap_or_else(|err| err.into_inner());
         let redacted = match engine.redact_bytes(&decoded) {
             Ok(pair) => pair,
-            Err(err) => return error_response(StatusCode::BAD_REQUEST, &format!("redact: {err}")),
+            Err(err) => {
+                let message = err.to_string();
+                if let Some(rest) = message.strip_prefix("refused: ") {
+                    tracing::warn!(path = %path, "{rest}");
+                    return block_response(classify(&path), rest);
+                }
+                return error_response(StatusCode::BAD_REQUEST, &format!("redact: {message}"));
+            }
         };
         if let Err(err) = engine.save_if_dirty() {
             tracing::warn!("vault save failed: {err}");
@@ -313,10 +320,9 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
             );
         }
     };
-    let mut restorer = ByteRestorer::new(map, json_escape);
-    let mut restored = restorer.push(&bytes);
-    restored.push_str(&restorer.finish());
-    let count = restorer.restored();
+    let (restored, count, unknown) =
+        crate::stream::restore_response_body(&bytes, &map, json_escape);
+    log_unknown_placeholders(&path, unknown);
     if count > 0 {
         if let Ok(mut audit) = state.audit.lock() {
             if let Err(err) = audit.record_response(&path, count) {
@@ -411,6 +417,7 @@ fn stream_body(
                     if !tail.is_empty() {
                         yield Ok(Bytes::from(tail));
                     }
+                    log_unknown_placeholders(&path, restorer.unknown());
                     log_restored(&audit, &path, restorer.restored());
                     yield Err(std::io::Error::other(err));
                     return;
@@ -421,9 +428,21 @@ fn stream_body(
         if !tail.is_empty() {
             yield Ok(Bytes::from(tail));
         }
+        log_unknown_placeholders(&path, restorer.unknown());
         log_restored(&audit, &path, restorer.restored());
     };
     Body::from_stream(body)
+}
+
+fn log_unknown_placeholders(path: &str, unknown: usize) {
+    if unknown == 0 {
+        return;
+    }
+    tracing::warn!(
+        path = %path,
+        unknown_placeholders = unknown,
+        "response placeholders were not restored"
+    );
 }
 
 fn log_restored(audit: &Mutex<AuditLog>, path: &str, restored: usize) {

@@ -110,7 +110,7 @@ impl Corpus {
     }
 
     pub fn engine(&self) -> Engine {
-        Engine::new(Vault::ephemeral(), &self.redact).expect("bench corpus is valid")
+        Engine::new(Vault::ephemeral_for_bench(), &self.redact).expect("bench corpus is valid")
     }
 
     pub fn payload(&self, name: &str) -> &Payload {

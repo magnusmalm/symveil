@@ -25,7 +25,7 @@ use tokio::net::TcpListener;
 
 const AWS: &str = "AKIAIOSFODNN7EXAMPLE";
 const GITHUB: &str = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
-const DUMMY: &str = "@@sv:00000000@@";
+const DUMMY: &str = "@@sv:0000000000000000@@";
 
 #[derive(Clone)]
 struct MockState {
@@ -494,20 +494,34 @@ fn placeholders(body: &str) -> Vec<String> {
     let bytes = body.as_bytes();
     let mut found = Vec::new();
     let mut index = 0;
-    while index + 15 <= bytes.len() {
-        let token = &bytes[index..index + 15];
-        let hex = token.len() >= 15
-            && &token[..5] == b"@@sv:"
-            && &token[13..15] == b"@@"
-            && token[5..13].iter().all(|byte| byte.is_ascii_hexdigit());
-        if hex {
-            found.push(body[index..index + 15].to_string());
-            index += 15;
+    while index < bytes.len() {
+        if let Some(len) = placeholder_len_at(bytes, index) {
+            found.push(body[index..index + len].to_string());
+            index += len;
         } else {
             index += 1;
         }
     }
     found
+}
+
+fn placeholder_len_at(bytes: &[u8], index: usize) -> Option<usize> {
+    if index + 5 > bytes.len() || &bytes[index..index + 5] != b"@@sv:" {
+        return None;
+    }
+    for hex_len in [16usize, 8usize] {
+        let total = 5 + hex_len + 2;
+        if index + total > bytes.len() || &bytes[index + 5 + hex_len..index + total] != b"@@" {
+            continue;
+        }
+        if bytes[index + 5..index + 5 + hex_len]
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Some(total);
+        }
+    }
+    None
 }
 
 fn build_sse(

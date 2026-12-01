@@ -1176,6 +1176,33 @@ fn claude_smoke_refuses_a_git_repo_and_a_caller_path() {
 }
 
 #[test]
+fn claude_smoke_synthetic_thinking_round_trip_hides_the_keyword() {
+    let outside = temp_dir("claude-smoke-synthetic");
+    let bin = env!("CARGO_BIN_EXE_symveil");
+    let run = Command::new(repo().join("scripts/claude-smoke.sh"))
+        .current_dir(&outside)
+        .env("SYMVEIL_SMOKE_SYNTHETIC", "1")
+        .env("SYMVEIL_BIN", bin)
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("thinking round trip kept the placeholder"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("zephyrmarkerqq"), "{stdout}");
+    assert!(!stderr.contains("zephyrmarkerqq"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
 fn claude_smoke_times_out_and_keeps_a_filtered_log() {
     let home = temp_dir("claude-timeout-home");
     let state = temp_dir("claude-timeout-state");

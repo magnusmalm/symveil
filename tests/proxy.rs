@@ -1046,8 +1046,22 @@ async fn run_case(case: Case<'_>) {
     let redact = symveil::config::Config::parse(case.config)
         .unwrap_or_else(|err| panic!("{}: parse config: {err:#}", case.name))
         .redact;
+    let mut engine = build_engine(Vault::ephemeral(), &redact).unwrap();
     let placeholder = match case.kind {
-        Kind::Redact => Some(placeholder_for(&redact, case.text, case.marker)),
+        Kind::Redact => {
+            let (redacted, hits) = engine.redact_str(case.text).unwrap();
+            assert!(
+                !redacted.contains(case.marker),
+                "{}: {redacted}",
+                case.name
+            );
+            Some(
+                hits.into_iter()
+                    .find(|hit| hit.original.contains(case.marker))
+                    .unwrap_or_else(|| panic!("{}: no hit", case.name))
+                    .placeholder,
+            )
+        }
         Kind::Warn | Kind::Block => None,
     };
     let echo = placeholder
@@ -1066,7 +1080,7 @@ async fn run_case(case: Case<'_>) {
     let dir = temp_dir(&format!("actions-{}", case.name));
     let audit_path = dir.join("audit.jsonl");
     let state = AppState::new(
-        build_engine(Vault::ephemeral(), &redact).unwrap(),
+        engine,
         openai,
         anthropic,
         AuditLog::open(&audit_path).unwrap(),
@@ -1254,16 +1268,6 @@ async fn check_endpoint(
             );
         }
     }
-}
-
-fn placeholder_for(redact: &RedactSection, text: &str, marker: &str) -> String {
-    let mut engine = build_engine(Vault::ephemeral(), redact).unwrap();
-    let (redacted, hits) = engine.redact_str(text).unwrap();
-    assert!(!redacted.contains(marker), "{redacted}");
-    hits.into_iter()
-        .find(|hit| hit.original.contains(marker))
-        .unwrap()
-        .placeholder
 }
 
 fn install_logs() -> Arc<Mutex<Vec<String>>> {
@@ -1980,5 +1984,185 @@ async fn grok_include_stays_on_the_subscription_host_and_drops_on_api_xai() {
     assert!(!audit.contains("AKIA"), "{audit}");
     let logged = log_lines_containing("synthetic-session-7f3a");
     assert!(logged.is_empty(), "{logged}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mock upstream puts a synthetic keyword's placeholder in `thinking_delta`.
+/// The client echoes that thinking block on the next turn. The mock must not
+/// see the keyword: thinking is not restored, so the echo is still the placeholder.
+#[tokio::test]
+async fn thinking_round_trip_never_sends_the_keyword_upstream() {
+    let term = "zephyrmarkerqq";
+    let redact = RedactSection {
+        internal_domains: Vec::new(),
+        keyword_terms: vec![term.to_string()],
+        ..RedactSection::default()
+    };
+    let mut engine = build_engine(Vault::ephemeral(), &redact).unwrap();
+    let placeholder = engine
+        .redact_str(&format!("note {term}"))
+        .unwrap()
+        .1
+        .into_iter()
+        .find(|hit| hit.original == term)
+        .expect("keyword hit")
+        .placeholder;
+    let sse = format!(
+        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"consider {placeholder}\"}}}}\n\n"
+    );
+    let (openai, _) = spawn_mock(b"{}".to_vec(), false).await;
+    let (anthropic, seen) = spawn_mock(sse.into_bytes(), true).await;
+    let dir = temp_dir("thinking-round-trip");
+    let state = AppState::new(
+        engine,
+        openai,
+        anthropic,
+        AuditLog::open(&dir.join("audit.jsonl")).unwrap(),
+        30,
+    )
+    .unwrap();
+    let proxy = spawn_proxy(state).await;
+    let client = reqwest::Client::new();
+    let first = client
+        .post(format!("{proxy}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(format!(
+            r#"{{"model":"claude-test","max_tokens":16,"stream":true,"messages":[{{"role":"user","content":"note {term}"}}]}}"#
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let body = first.text().await.unwrap();
+    assert!(
+        !body.contains(term),
+        "thinking was restored to the client: {body}"
+    );
+    assert!(body.contains(&placeholder), "{body}");
+    let echoed = if body.contains(term) {
+        term.to_string()
+    } else {
+        placeholder.clone()
+    };
+    let second = serde_json::json!({
+        "model": "claude-test",
+        "max_tokens": 16,
+        "stream": true,
+        "messages": [
+            {"role": "user", "content": "continue"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": echoed, "signature": "sig-synthetic"},
+                {"type": "text", "text": "ok"}
+            ]}
+        ]
+    });
+    let follow = client
+        .post(format!("{proxy}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(second.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(follow.status(), 200);
+    let hits = seen.lock().unwrap();
+    assert!(hits.len() >= 2, "expected two upstream requests");
+    for hit in hits.iter() {
+        let forwarded = String::from_utf8_lossy(&hit.body);
+        assert!(
+            !forwarded.contains(term),
+            "upstream saw the keyword in thinking echo: {forwarded}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn structural_keyword_is_refused_before_the_upstream() {
+    let _logs = install_logs();
+    let term = "zephyrmarkerqq";
+    let redact = RedactSection {
+        internal_domains: Vec::new(),
+        keyword_terms: vec![term.to_string()],
+        ..RedactSection::default()
+    };
+    let engine = build_engine(Vault::ephemeral(), &redact).unwrap();
+    let (openai, _) = spawn_mock(b"{}".to_vec(), false).await;
+    let (anthropic, seen) = spawn_mock(b"{}".to_vec(), false).await;
+    let dir = temp_dir("structural-refuse");
+    let state = AppState::new(
+        engine,
+        openai,
+        anthropic,
+        AuditLog::open(&dir.join("audit.jsonl")).unwrap(),
+        30,
+    )
+    .unwrap();
+    let proxy = spawn_proxy(state).await;
+    let body = serde_json::json!({
+        "model": "claude-test",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [{"name": term, "description": "runs things"}]
+    });
+    let response = reqwest::Client::new()
+        .post(format!("{proxy}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let text = response.text().await.unwrap();
+    assert!(text.contains("tools.0.name"), "{text}");
+    assert!(!text.contains(term), "{text}");
+    assert!(seen.lock().unwrap().is_empty(), "upstream was contacted");
+    let logged = log_lines_containing("non-text");
+    assert!(logged.contains("tools.0.name"), "{logged}");
+    assert!(!logged.contains(term), "{logged}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn unknown_placeholders_are_counted_without_the_token() {
+    let _logs = install_logs();
+    let redact = RedactSection {
+        internal_domains: Vec::new(),
+        ..RedactSection::default()
+    };
+    let engine = build_engine(Vault::ephemeral(), &redact).unwrap();
+    let token = "@@sv:abcd@@";
+    let (openai, _) = spawn_mock(b"{}".to_vec(), false).await;
+    let (anthropic, _) = spawn_mock(
+        format!(r#"{{"content":[{{"type":"text","text":"see {token}"}}]}}"#).into_bytes(),
+        false,
+    )
+    .await;
+    let dir = temp_dir("unknown-placeholder");
+    let state = AppState::new(
+        engine,
+        openai,
+        anthropic,
+        AuditLog::open(&dir.join("audit.jsonl")).unwrap(),
+        30,
+    )
+    .unwrap();
+    let proxy = spawn_proxy(state).await;
+    let response = reqwest::Client::new()
+        .post(format!("{proxy}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(r#"{"model":"claude-test","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    assert!(text.contains(token), "{text}");
+    let logged = log_lines_containing("unknown_placeholders");
+    assert!(logged.contains("unknown_placeholders=1"), "{logged}");
+    assert!(!logged.contains(token), "{logged}");
     let _ = std::fs::remove_dir_all(&dir);
 }

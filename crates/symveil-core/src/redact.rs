@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde_json::Value;
 use symveil_detect::aws::boundary_parts;
 
@@ -99,6 +99,18 @@ enum Node {
 
 fn keeps_string(kind: Node) -> bool {
     !matches!(kind, Node::Text | Node::Fragment | Node::ToolInput)
+}
+
+fn learned_symbol_rule(rule: Option<&str>) -> bool {
+    rule.is_some_and(|rule| rule.starts_with("learned-symbol-"))
+}
+
+fn join_path(parent: &str, piece: &str) -> String {
+    if parent.is_empty() {
+        piece.to_string()
+    } else {
+        format!("{parent}.{piece}")
+    }
 }
 
 fn element_node(kind: Node) -> Node {
@@ -342,6 +354,9 @@ pub struct Engine {
     category_actions: HashMap<Category, Action>,
     binary_mode: BinaryMode,
     binary_notes: Vec<BinaryNote>,
+    /// Field paths where a keyword or vault term sits in a value that is not
+    /// redacted. The request is refused instead of forwarded.
+    concealed_paths: Vec<String>,
 }
 
 impl Engine {
@@ -398,6 +413,7 @@ impl Engine {
             category_actions,
             binary_mode: BinaryMode::Block,
             binary_notes: Vec::new(),
+            concealed_paths: Vec::new(),
         })
     }
 
@@ -446,6 +462,7 @@ impl Engine {
 
     pub fn redact_bytes(&mut self, body: &[u8]) -> Result<(Vec<u8>, Vec<Hit>)> {
         self.binary_notes.clear();
+        self.concealed_paths.clear();
         if body.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -464,7 +481,14 @@ impl Engine {
                 Value::Object(map) if is_api_body(map) => Node::Request,
                 _ => Node::Fragment,
             };
-            self.redact_value(&mut value, &mut hits, root)?;
+            self.redact_value(&mut value, &mut hits, root, "")?;
+            if !self.concealed_paths.is_empty() {
+                let paths = self.concealed_paths.join(", ");
+                bail!(
+                    "refused: {} non-text field(s) contain a configured term ({paths})",
+                    self.concealed_paths.len()
+                );
+            }
             let out = serde_json::to_vec(&value)?;
             return Ok((out, hits));
         }
@@ -492,7 +516,13 @@ impl Engine {
     /// `@@sv:0123abcd@@` is rejected (`tools.0.custom.name` must match
     /// `^[A-Za-z0-9_-]{1,128}$`). Free text — message text, tool descriptions,
     /// and tool-call inputs — is still redacted.
-    fn redact_value(&mut self, value: &mut Value, hits: &mut Vec<Hit>, kind: Node) -> Result<()> {
+    fn redact_value(
+        &mut self,
+        value: &mut Value,
+        hits: &mut Vec<Hit>,
+        kind: Node,
+        path: &str,
+    ) -> Result<()> {
         if value.is_object() {
             let decision = self.decide_binary(value.as_object().expect("object"));
             match decision {
@@ -510,6 +540,7 @@ impl Engine {
             }
         }
         if matches!(kind, Node::Frozen | Node::Opaque) {
+            self.collect_sealed(value, path);
             return Ok(());
         }
         let number_text = match &*value {
@@ -527,6 +558,7 @@ impl Engine {
         match value {
             Value::String(text) => {
                 if keeps_string(kind) {
+                    self.note_sealed_string(text, path);
                     return Ok(());
                 }
                 let (redacted, found) = self.redact_str(text)?;
@@ -535,19 +567,82 @@ impl Engine {
             }
             Value::Array(items) => {
                 let child = element_node(kind);
-                for item in &mut *items {
-                    self.redact_value(item, hits, child)?;
+                for (index, item) in items.iter_mut().enumerate() {
+                    let child_path = join_path(path, &index.to_string());
+                    self.redact_value(item, hits, child, &child_path)?;
                 }
                 if !matches!(kind, Node::SchemaEnum | Node::Opaque | Node::Frozen) {
                     self.seal_array(items, hits)?;
                 }
             }
             Value::Object(map) => {
-                self.redact_object(map, hits, kind)?;
+                self.redact_object(map, hits, kind, path)?;
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
         Ok(())
+    }
+
+    /// A keyword, or a vault term that is not a codename, in a field the
+    /// walker does not redact. Codenames stay out of this check so a name
+    /// term equal to a tool name still redacts prose and leaves the tool
+    /// name in place.
+    fn sealed_leak(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.plan(text).iter().any(|span| {
+            if span.rule.as_deref() == Some("keyword") {
+                return true;
+            }
+            let matched = &text[span.start..span.end];
+            // Learned symbols that equal protocol tokens are still skipped in
+            // structural fields. The protocol-token test covers that. A
+            // keyword or any other vault term is refused.
+            if learned_symbol_rule(span.rule.as_deref())
+                || learned_symbol_rule(self.vault.rule_of(matched))
+            {
+                return false;
+            }
+            match self.vault.category_of(matched) {
+                Some(Category::Codename) | None => false,
+                Some(_) => true,
+            }
+        })
+    }
+
+    fn note_sealed_string(&mut self, text: &str, path: &str) {
+        if self.sealed_leak(text) {
+            self.push_concealed(if path.is_empty() { "request" } else { path });
+        }
+    }
+
+    fn push_concealed(&mut self, path: &str) {
+        if !self.concealed_paths.iter().any(|item| item == path) {
+            self.concealed_paths.push(path.to_string());
+        }
+    }
+
+    fn collect_sealed(&mut self, value: &Value, path: &str) {
+        match value {
+            Value::String(text) => self.note_sealed_string(text, path),
+            Value::Number(number) => self.note_sealed_string(&number.to_string(), path),
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    let child = join_path(path, &index.to_string());
+                    self.collect_sealed(item, &child);
+                }
+            }
+            Value::Object(map) => self.collect_sealed_map(map, path),
+            Value::Null | Value::Bool(_) => {}
+        }
+    }
+
+    fn collect_sealed_map(&mut self, map: &serde_json::Map<String, Value>, path: &str) {
+        for (key, child) in map {
+            let child_path = join_path(path, key);
+            self.collect_sealed(child, &child_path);
+        }
     }
 
     fn decide_binary(&self, object: &serde_json::Map<String, Value>) -> binary::Decision {
@@ -625,9 +720,11 @@ impl Engine {
         map: &mut serde_json::Map<String, Value>,
         hits: &mut Vec<Hit>,
         kind: Node,
+        path: &str,
     ) -> Result<()> {
         let kind = refine(kind, map);
         if matches!(kind, Node::Frozen | Node::Opaque) {
+            self.collect_sealed_map(map, path);
             return Ok(());
         }
         let keep_keys = matches!(kind, Node::SchemaProps);
@@ -637,6 +734,7 @@ impl Engine {
         for key in keys {
             let mut child = map.remove(&key).expect("key present");
             let child_kind = child_node(kind, &key, &child);
+            let child_path = join_path(path, &key);
             let (redacted_key, key_hits) = if keep_keys {
                 (key.clone(), Vec::new())
             } else {
@@ -644,21 +742,23 @@ impl Engine {
             };
             hits.extend(key_hits);
             if matches!(child_kind, Node::Frozen) {
+                self.collect_sealed(&child, &child_path);
                 rebuilt.push((redacted_key, child));
                 continue;
             }
             if let Value::String(text) = &child {
                 if keeps_string(child_kind) {
                     // Protocol tokens and schema identifiers stay byte for byte.
+                    self.note_sealed_string(text, &child_path);
                 } else if let Some(hit) = self.labeled_value_hit(&key, text)? {
                     let placeholder = hit.placeholder.clone();
                     hits.push(hit);
                     child = Value::String(placeholder);
                 } else {
-                    self.redact_value(&mut child, hits, child_kind)?;
+                    self.redact_value(&mut child, hits, child_kind, &child_path)?;
                 }
             } else {
-                self.redact_value(&mut child, hits, child_kind)?;
+                self.redact_value(&mut child, hits, child_kind, &child_path)?;
             }
             rebuilt.push((redacted_key, child));
         }
@@ -1883,7 +1983,7 @@ mod tests {
         let body = serde_json::json!({
             "model": "claude-test",
             "max_tokens": 8,
-            "thinking": {"type": "adaptive"},
+            "thinking": {"type": "enabled"},
             "messages": [{
                 "role": "user",
                 "content": "see the blue widget and AKIAIOSFODNN7EXAMPLE"
@@ -1894,7 +1994,7 @@ mod tests {
             .redact_bytes(&serde_json::to_vec(&body).unwrap())
             .unwrap();
         let value: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(value["thinking"]["type"], "adaptive");
+        assert_eq!(value["thinking"]["type"], "enabled");
         assert_eq!(value["tools"][0]["name"], "Bash");
         assert_eq!(value["messages"][0]["role"], "user");
         let text = value["messages"][0]["content"].as_str().unwrap();
@@ -1912,6 +2012,76 @@ mod tests {
         let restored = restored + &restorer.finish();
         assert!(restored.contains("blue widget"), "{restored}");
         assert!(!restored.contains(holder), "{restored}");
+    }
+
+    #[test]
+    fn keyword_or_vault_term_in_a_structural_field_is_refused() {
+        let term = "zephyrmarkerqq";
+        let mut keywords = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec![term.into()],
+            ..RedactSection::default()
+        });
+        let tool_name = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"name": term, "description": "runs things"}]
+        });
+        let err = keywords
+            .redact_bytes(&serde_json::to_vec(&tool_name).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tools.0.name"), "{err}");
+        assert!(err.contains("non-text"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let thinking = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": format!("use {term}"), "signature": "sig"}]
+            }]
+        });
+        let err = keywords
+            .redact_bytes(&serde_json::to_vec(&thinking).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("thinking"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let mut secret_engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            ..RedactSection::default()
+        });
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        secret_engine
+            .redact_str(&format!("note {secret}"))
+            .unwrap();
+        let named = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "mcp_servers": [{"name": secret, "type": "stdio"}]
+        });
+        let err = secret_engine
+            .redact_bytes(&serde_json::to_vec(&named).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mcp_servers.0.name"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+
+        let prose = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": format!("see {term}")}]
+        });
+        let (out, _) = keywords
+            .redact_bytes(&serde_json::to_vec(&prose).unwrap())
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(term), "{text}");
     }
 
     fn tool_token_ok(name: &str) -> bool {
@@ -2193,13 +2363,13 @@ mod tests {
         let input = "host fw.aurora.corp tftp 10.8.0.14 keep 127.0.0.1 key AKIAIOSFODNN7EXAMPLE token acme_live_abcdefghij";
         let (left_text, left_hits) = left.redact_str(input).unwrap();
         let (right_text, right_hits) = right.redact_str(input).unwrap();
-        assert_eq!(left_text, right_text);
+        assert_ne!(left_text, right_text);
         assert_eq!(left_hits.len(), right_hits.len());
         for (left_hit, right_hit) in left_hits.iter().zip(&right_hits) {
             assert_eq!(left_hit.action, Action::Redact);
             assert_eq!(right_hit.action, Action::Redact);
             assert_eq!(left_hit.original, right_hit.original);
-            assert_eq!(left_hit.placeholder, right_hit.placeholder);
+            assert_ne!(left_hit.placeholder, right_hit.placeholder);
             assert_eq!(left_hit.rule, right_hit.rule);
             assert_eq!(left_hit.category, right_hit.category);
         }

@@ -228,6 +228,135 @@ else
   die "symveil binary not found"
 fi
 
+# Synthetic thinking round trip. A local mock returns a placeholder inside
+# thinking_delta. The next request echoes that block. The mock must not see
+# the keyword. Real Claude and symveil-capture are not required.
+if [ "${SYMVEIL_SMOKE_SYNTHETIC:-}" = "1" ]; then
+  term=zephyrmarkerqq
+  printf '%s\n' "$term" > "$work/keywords.txt"
+  chmod 600 "$work/keywords.txt"
+  cat > "$work/symveil.toml" <<'EOF'
+[proxy]
+listen = "127.0.0.1"
+
+[redact]
+learned = false
+keywords = "keywords.txt"
+EOF
+  cat > "$work/mock.py" <<'PY'
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("content-length", "0"))
+        body = self.rfile.read(length)
+        with open(HITS, "ab") as handle:
+            handle.write(body + b"\n")
+        text = body.decode("utf-8", "replace")
+        start = text.find("@@sv:")
+        end = text.find("@@", start + 5) if start >= 0 else -1
+        token = text[start:end + 2] if start >= 0 and end > start else "@@sv:0123456789abcdef@@"
+        payload = (
+            'event: content_block_delta\n'
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"consider %s"}}\n\n'
+            % token
+        ).encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, _format, *_args):
+        return
+
+HITS = ""
+
+def main():
+    global HITS
+    import sys
+    HITS = sys.argv[1]
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    with open(sys.argv[2], "w", encoding="utf-8") as handle:
+        handle.write("http://127.0.0.1:%s\n" % server.server_address[1])
+    server.serve_forever()
+
+if __name__ == "__main__":
+    main()
+PY
+  python3 "$work/mock.py" "$work/hits" "$work/mock.url" &
+  capture_pid=$!
+  mock_url=
+  i=0
+  while [ "$i" -lt 50 ]; do
+    if [ -s "$work/mock.url" ]; then
+      mock_url=$(awk 'NR==1 { print; exit }' "$work/mock.url")
+    fi
+    if [ -n "$mock_url" ]; then
+      break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+  done
+  if [ -z "$mock_url" ]; then
+    die "synthetic upstream did not listen"
+  fi
+  NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info "$symveil_bin" proxy \
+    --repo "$work" \
+    --config "$work/symveil.toml" \
+    --port 0 \
+    --no-learned \
+    --keywords "$work/keywords.txt" \
+    --openai-base http://127.0.0.1:9 \
+    --anthropic-base "$mock_url" \
+    >"$work/proxy.out" 2>"$work/proxy.err" &
+  proxy_pid=$!
+  proxy_origin=
+  i=0
+  while [ "$i" -lt 50 ]; do
+    if [ -s "$work/proxy.err" ]; then
+      proxy_origin=$(awk '/^symveil listening on / { print $4; exit }' "$work/proxy.err")
+    fi
+    if [ -n "$proxy_origin" ]; then
+      break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+  done
+  if [ -z "$proxy_origin" ]; then
+    die "proxy did not listen"
+  fi
+  curl -sS -D "$work/first.hdr" -o "$work/first.body" \
+    -H 'content-type: application/json' \
+    -H 'anthropic-version: 2023-06-01' \
+    --data "{\"model\":\"claude-test\",\"max_tokens\":16,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"note ${term}\"}]}" \
+    "${proxy_origin}/v1/messages" || die "first request failed"
+  if grep -q "$term" "$work/first.body"; then
+    die "thinking was restored"
+  fi
+  if ! grep -q '@@sv:' "$work/first.body"; then
+    die "thinking delta had no placeholder"
+  fi
+  token=$(sed -n 's/.*"thinking":"consider \(@@sv:[0-9a-fA-F]*@@\)".*/\1/p' "$work/first.body")
+  if [ -z "$token" ]; then
+    die "could not read the thinking placeholder"
+  fi
+  curl -sS -o "$work/second.body" \
+    -H 'content-type: application/json' \
+    -H 'anthropic-version: 2023-06-01' \
+    --data "{\"model\":\"claude-test\",\"max_tokens\":16,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"continue\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"consider ${token}\",\"signature\":\"sig-synthetic\"},{\"type\":\"text\",\"text\":\"ok\"}]}]}" \
+    "${proxy_origin}/v1/messages" || die "second request failed"
+  if grep -q "$term" "$work/hits"; then
+    die "upstream saw the keyword"
+  fi
+  if ! grep -q "$token" "$work/hits"; then
+    die "upstream did not receive the placeholder"
+  fi
+  echo "claude-smoke: thinking round trip kept the placeholder"
+  exit 0
+fi
+
 if ! command -v claude >/dev/null 2>&1; then
   die "claude is not on PATH"
 fi
