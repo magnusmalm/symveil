@@ -3,9 +3,9 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TOKEN: &str = "synthetic-token-not-a-secret";
 
@@ -392,3 +392,439 @@ fn grok_smoke_refuses_a_git_repo_and_a_caller_path() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&outside);
 }
+
+struct SmokeOut {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn smoke_wait(cmd: &mut Command, limit: Duration) -> SmokeOut {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("grok-smoke did not exit within {limit:?}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    SmokeOut {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+fn http_reply(listener: TcpListener) {
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else {
+                continue;
+            };
+            read_headers(&mut conn);
+            let body = "{\"ok\":true}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = conn.write_all(resp.as_bytes());
+            let _ = conn.shutdown(Shutdown::Both);
+        }
+    });
+}
+
+/// The `proxied` line is on stdout and matches the smoke grep. Stderr has the
+/// listening banner and does not have that line.
+#[test]
+fn proxy_log_line_matches_the_smoke_grep() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    http_reply(listener);
+    let dir = temp_dir("proxy-log");
+    std::fs::write(
+        dir.join("symveil.toml"),
+        "[proxy]\nlisten = \"127.0.0.1\"\n",
+    )
+    .unwrap();
+    let err_path = dir.join("proxy.err");
+    let out_path = dir.join("proxy.out");
+    let err = std::fs::File::create(&err_path).unwrap();
+    let out = std::fs::File::create(&out_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_symveil"))
+        .current_dir(&dir)
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("RUST_LOG", "symveil=info,symveil_core=info")
+        .args([
+            "proxy",
+            "--repo",
+            ".",
+            "--config",
+            "symveil.toml",
+            "--port",
+            "0",
+            "--openai-base",
+            &format!("http://127.0.0.1:{port}"),
+            "--anthropic-base",
+            &format!("http://127.0.0.1:{port}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err))
+        .spawn()
+        .unwrap();
+    let origin = wait_listen(&err_path);
+    for path in ["/v1/responses", "/v1/chat/completions", "/v1/messages"] {
+        http_post(&origin, path, "{\"input\":[]}");
+    }
+    let stdout = wait_log(&out_path, "path=/v1/messages");
+    let stderr = std::fs::read_to_string(&err_path).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    for needle in [
+        "path=/v1/responses ",
+        "path=/v1/chat/completions ",
+        "path=/v1/messages ",
+    ] {
+        let line = stdout
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle} in stdout:\n{stdout}"));
+        assert!(
+            line.contains("method=") && line.contains("status=200"),
+            "{line}"
+        );
+    }
+    assert!(
+        !stderr.contains("path=/v1/"),
+        "request line leaked onto stderr:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn wait_log(log: &Path, needle: &str) -> String {
+    for _ in 0..50 {
+        if let Ok(text) = std::fs::read_to_string(log) {
+            if text.contains(needle) {
+                return text;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "log never contained {needle}:\n{}",
+        std::fs::read_to_string(log).unwrap_or_default()
+    );
+}
+
+fn wait_listen(log: &Path) -> String {
+    for _ in 0..50 {
+        if let Ok(text) = std::fs::read_to_string(log) {
+            if let Some(rest) = text
+                .lines()
+                .find(|line| line.starts_with("symveil listening on "))
+                .and_then(|line| line.split_whitespace().nth(3))
+            {
+                return rest.to_string();
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "proxy did not listen:\n{}",
+        std::fs::read_to_string(log).unwrap_or_default()
+    );
+}
+
+fn http_post(origin: &str, path: &str, body: &str) {
+    let addr = origin.trim_start_matches("http://");
+    let mut conn = TcpStream::connect(addr).unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    conn.write_all(req.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    let _ = conn.read_to_end(&mut buf);
+}
+
+#[test]
+fn grok_smoke_rejects_a_missing_custom_model_without_reading_auth() {
+    let home = temp_dir("smoke-home");
+    let grok_dir = home.join(".grok");
+    std::fs::create_dir_all(&grok_dir).unwrap();
+    std::fs::write(
+        grok_dir.join("config.toml"),
+        "[models]\nsession_summary = \"symveil-grok\"\napi_key = \"synthetic-config-secret\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        grok_dir.join("auth.json"),
+        "{\"access_token\":\"synthetic-auth-secret\"}\n",
+    )
+    .unwrap();
+    let bin = temp_dir("smoke-missing-bin");
+    write_exe(
+        &bin.join("grok"),
+        "#!/bin/sh\nprintf '%s\\n' ran > \"${CAPTURE:?}/ran\"\n",
+    );
+    let outside = temp_dir("smoke-missing-cwd");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = Command::new(repo().join("scripts/grok-smoke.sh"))
+        .current_dir(&outside)
+        .env("HOME", &home)
+        .env("PATH", &path)
+        .env("CAPTURE", &bin)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&run.stderr);
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(!run.status.success(), "{err}");
+    assert!(err.contains("session_summary"), "{err}");
+    assert!(err.contains("symveil-grok"), "{err}");
+    assert!(!err.contains("synthetic-config-secret"), "{err}");
+    assert!(!err.contains("synthetic-auth-secret"), "{err}{out}");
+    assert!(
+        !bin.join("ran").exists(),
+        "grok started for a missing model"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn grok_smoke_times_out_and_keeps_a_filtered_log() {
+    let home = temp_dir("smoke-timeout-home");
+    let state = temp_dir("smoke-timeout-state");
+    let bin = temp_dir("smoke-timeout-bin");
+    write_exe(&bin.join("timeout"), "#!/bin/sh\nexit 1\n");
+    write_exe(
+        &bin.join("grok"),
+        "#!/bin/sh\necho 'Authorization: Bearer synthetic-session-7f3a' >&2\nsleep 300\n",
+    );
+    write_exe(
+        &bin.join("symveil-capture"),
+        "#!/bin/sh\necho 'listening http://127.0.0.1:9'\necho 'Cookie: synthetic-session=7f3a' >&2\nsleep 300\n",
+    );
+    let outside = temp_dir("smoke-timeout-cwd");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = Command::new(repo().join("scripts/grok-smoke.sh"));
+    cmd.current_dir(&outside)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &state)
+        .env("PATH", &path)
+        .env("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil"))
+        .env("SYMVEIL_CAPTURE", bin.join("symveil-capture"))
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("GROK_SMOKE_TIMEOUT", "2");
+    let run = smoke_wait(&mut cmd, Duration::from_secs(20));
+    assert!(!run.status.success(), "{}", run.stderr);
+    assert!(run.stderr.contains("timed out"), "{}", run.stderr);
+    assert!(run.stderr.contains("running grok"), "{}", run.stderr);
+    assert!(
+        !run.stderr.contains("synthetic-session-7f3a"),
+        "{}",
+        run.stderr
+    );
+    let kept = state.join("symveil/grok-smoke-last/grok.err");
+    let kept_text = std::fs::read_to_string(&kept).unwrap_or_default();
+    assert!(!kept_text.contains("synthetic-session-7f3a"), "{kept_text}");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn grok_smoke_counts_chat_completions_and_rejects_a_bypass() {
+    let home = temp_dir("smoke-ok-home");
+    std::fs::create_dir_all(home.join(".grok")).unwrap();
+    std::fs::write(
+        home.join(".grok/config.toml"),
+        "[models]\nsession_summary = \"grok-4.6\"\ndefault = \"grok-4.6\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".grok/auth.json"),
+        "{\"access_token\":\"synthetic-auth-secret\"}\n",
+    )
+    .unwrap();
+    let bin = temp_dir("smoke-ok-bin");
+    let args = bin.join("args");
+    write_exe(&bin.join("symveil-capture"), SMOKE_CAPTURE);
+    write_exe(
+        &bin.join("grok"),
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+base=${{GROK_CLI_CHAT_PROXY_BASE_URL:?}}
+curl -sS -o /dev/null --max-time 5 -X POST "$base/chat/completions" \
+  -H "Authorization: Bearer synthetic-session-7f3a" \
+  -H "Content-Type: application/json" \
+  --data '{{"messages":[{{"role":"user","content":"AKIAIOSFODNN7EXAMPLE ghp_cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1"}}]}}'
+printf '%s\n' ok
+"#,
+            args.display()
+        ),
+    );
+    let outside = temp_dir("smoke-ok-cwd");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = Command::new(repo().join("scripts/grok-smoke.sh"));
+    cmd.current_dir(&outside)
+        .env("HOME", &home)
+        .env("PATH", &path)
+        .env("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil"))
+        .env("SYMVEIL_CAPTURE", bin.join("symveil-capture"))
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("GROK_SMOKE_TIMEOUT", "30");
+    let run = smoke_wait(&mut cmd, Duration::from_secs(40));
+    assert!(
+        run.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(run.stderr.contains("running grok"), "{}", run.stderr);
+    assert!(run.stderr.contains("scan"), "{}", run.stderr);
+    assert!(run.stdout.contains("value 1: masked"), "{}", run.stdout);
+    assert!(run.stdout.contains("value 2: masked"), "{}", run.stdout);
+    assert!(!run.stdout.contains("AKIA"), "{}", run.stdout);
+    assert!(!run.stdout.contains("ghp_"), "{}", run.stdout);
+    assert!(
+        !run.stderr.contains("synthetic-session-7f3a"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("synthetic-auth-secret"),
+        "{}",
+        run.stderr
+    );
+    let recorded = std::fs::read_to_string(&args).unwrap();
+    assert!(recorded.contains("--trust"), "{recorded}");
+    assert!(recorded.contains("dontAsk"), "{recorded}");
+    assert!(recorded.contains("--tools"), "{recorded}");
+    assert!(!recorded.contains("yolo"), "{recorded}");
+    assert!(!recorded.contains("always-approve"), "{recorded}");
+
+    write_exe(
+        &bin.join("grok"),
+        "#!/bin/sh\necho 'Authorization: Bearer synthetic-session-7f3a' >&2\nprintf '%s\\n' ok\n",
+    );
+    let state = temp_dir("smoke-bypass-state");
+    let mut bypass = Command::new(repo().join("scripts/grok-smoke.sh"));
+    bypass
+        .current_dir(&outside)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &state)
+        .env("PATH", &path)
+        .env("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil"))
+        .env("SYMVEIL_CAPTURE", bin.join("symveil-capture"))
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("GROK_SMOKE_TIMEOUT", "30");
+    let missed = smoke_wait(&mut bypass, Duration::from_secs(40));
+    assert!(!missed.status.success(), "{}", missed.stderr);
+    assert!(
+        missed.stderr.contains("grok did not use the proxy"),
+        "{}",
+        missed.stderr
+    );
+    assert!(
+        !missed.stderr.contains("synthetic-session-7f3a"),
+        "{}",
+        missed.stderr
+    );
+    let kept =
+        std::fs::read_to_string(state.join("symveil/grok-smoke-last/grok.err")).unwrap_or_default();
+    assert!(!kept.contains("synthetic-session-7f3a"), "{kept}");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&outside);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+const SMOKE_CAPTURE: &str = r#"#!/usr/bin/env python3
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+def arg(flag):
+    if flag in sys.argv:
+        return sys.argv[sys.argv.index(flag) + 1]
+    return None
+
+def scan():
+    text = open(arg("--fixture")).read()
+    blob = open(arg("--bodies"), "rb").read()
+    values = []
+    for line in text.splitlines():
+        if "=" in line and not line.startswith('#'):
+            values.append(line.split("=", 1)[1])
+    print("captured_requests=1")
+    for n, value in enumerate(values, 1):
+        label = "LEAKED" if value.encode() in blob else "masked"
+        print(f"value {n}: {label}")
+
+def forward():
+    bodies = arg("--bodies")
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(n)
+            if bodies:
+                with open(bodies, "ab") as handle:
+                    handle.write(body)
+            data = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        def log_message(self, fmt, *args):
+            sys.stderr.write("capture request\n")
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    host, port = httpd.server_address
+    print(f"listening http://{host}:{port}", flush=True)
+    httpd.serve_forever()
+
+if sys.argv[1] == "scan":
+    scan()
+elif sys.argv[1] == "forward":
+    forward()
+else:
+    sys.exit(2)
+"#;

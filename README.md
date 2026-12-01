@@ -184,6 +184,8 @@ scripts/symveil-grok -p "Explain this repo."
 
 No `XAI_API_KEY`, and no `[model]` `base_url`, for that setup. `grok login` has to have been done already. SymVeil redacts the body and restores the reply. It does not sandbox the agent.
 
+Delete a leftover API-model pointer before this path. In `~/.grok/config.toml`, remove `session_summary = "symveil-grok"`, `default = "symveil-grok"`, and the `[model.symveil-grok]` table. Grok still starts that id (`--model-id symveil-grok`) when `session_summary` names it, including after the table is gone. Built-in models such as `grok-4.6` do not need a `[model]` table. `scripts/grok-smoke.sh` reads only those two keys and the `[model.*]` headers. It exits if either key names a model that is not defined there and is not a built-in `grok-*` id. It does not read `~/.grok/auth.json` or any other key.
+
 `include` on `POST /v1/responses`:
 
 | Entry | `cli-chat-proxy.grok.com` | `api.x.ai` |
@@ -238,7 +240,9 @@ Server-side tools (web search, code interpreter, and the other hosted Responses 
 
 `scripts/grok-smoke.sh` is synthetic and local. Run it from a directory that is not a git checkout. It makes its own temp directory, refuses to stay anywhere else, and does not point grok at a project. The default uses the existing `grok login` and unsets `XAI_API_KEY` for that process. `--api` is the billed path and requires `XAI_API_KEY` already in the environment. The script never prints the key or the login token.
 
-The subscription run puts `symveil-capture` between the proxy and `https://cli-chat-proxy.grok.com`, then checks that a title request and a reply both returned HTTP 200, that grok printed a reply, and that the capture scan says the canary value is masked. Any 4xx or 5xx exits non-zero. `symveil-capture` is not built by this tree. Point `SYMVEIL_CAPTURE` at that binary, or put it on `PATH`. `--api` connects the proxy straight to `https://api.x.ai` so the `include` normalization sees that host, and it does not record bodies.
+The subscription run puts `symveil-capture` between the proxy and `https://cli-chat-proxy.grok.com`, then checks that grok printed a reply, that a model call returned HTTP 200, and that the capture scan says both canary values are masked. A model call is `POST /v1/responses`, `POST /v1/chat/completions`, or `POST /v1/messages`. Public grok source `2bdd1d6` posts `{GROK_CLI_CHAT_PROXY_BASE_URL}/responses` for the built-in models (`api_backend` is `responses`) and for the direct session-title client. `grok -p` is that source's headless prompt. The script also passes `--trust`, `--permission-mode dontAsk`, `--no-auto-update`, `--no-ask-user`, `--max-turns 1`, and an empty `--tools` allowlist, and it does not pass `--yolo`. Any 4xx or 5xx exits non-zero. Zero requests at the proxy exits with `grok did not use the proxy`. `symveil-capture` is not built by this tree. Point `SYMVEIL_CAPTURE` at that binary, or put it on `PATH`. `--api` connects the proxy straight to `https://api.x.ai` so the `include` normalization sees that host, and it does not record bodies.
+
+Progress lines go to stderr. `grok` is limited to 120 seconds (`GROK_SMOKE_TIMEOUT` overrides that), with stdin from `/dev/null`. On a failure the script prints method, path, and status only, and copies the filtered logs to `$XDG_STATE_HOME/symveil/grok-smoke-last/` (or `~/.local/state/symveil/grok-smoke-last/`), mode `0700`. The request line is the proxy's `proxied` event on stdout, `method=POST path=/v1/responses ... status=200`. The listening banner is on stderr. The script reads both. It sets `RUST_LOG=symveil=info,symveil_core=info`.
 
 ```bash
 cd /tmp
