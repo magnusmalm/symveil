@@ -75,6 +75,10 @@ summarize() {
     filter_log "$work/claude.version" >&2
   fi
   echo "claude-smoke: claude exit: ${claude_status:-not-run}" >&2
+  echo "claude-smoke: claude stdout (filtered, first 20 lines):" >&2
+  filter_log "$work/reply.txt" | head -n 20 >&2 || true
+  echo "claude-smoke: claude stderr (filtered, first 20 lines):" >&2
+  filter_log "$work/claude.err" | head -n 20 >&2 || true
   echo "claude-smoke: request lines (method, path, status only):" >&2
   summarize_one "proxy stdout" "$work/proxy.out"
   summarize_one "proxy stderr" "$work/proxy.err"
@@ -316,9 +320,21 @@ run_with_timeout "$timeout_secs" \
 claude_status=$?
 set -e
 echo "claude-smoke: claude finished exit=${claude_status}" >&2
+echo "claude-smoke: environment handed to claude (names only):" >&2
+if [ -f "$work/claude.err" ]; then
+  grep -E '^symveil-claude: child-env' "$work/claude.err" >&2 || true
+fi
+echo "claude-smoke: claude stdout (filtered, first 20 lines):" >&2
+filter_log "$work/reply.txt" | head -n 20 >&2 || true
+echo "claude-smoke: claude stderr (filtered, first 20 lines):" >&2
+filter_log "$work/claude.err" | head -n 20 >&2 || true
 
 if [ "$claude_status" -eq 124 ]; then
   die "claude timed out after ${timeout_secs}s"
+fi
+if ! grep -q 'ANTHROPIC_BASE_URL=set' "$work/claude.err" \
+  || ! grep -q 'proxy-match=yes' "$work/claude.err"; then
+  die "ANTHROPIC_BASE_URL was not set to the proxy origin in the environment handed to claude"
 fi
 if grep -E -h 'status=[45][0-9][0-9]' "$work/proxy.out" "$work/proxy.err" >/dev/null 2>&1; then
   die "upstream returned 4xx or 5xx"
@@ -332,7 +348,7 @@ fi
 
 proxy_hits=$(count_matches 'method=[A-Z]+ path=/v1/' "$work/proxy.out" "$work/proxy.err")
 if [ "${proxy_hits:-0}" -eq 0 ]; then
-  die "claude did not use the proxy"
+  die "claude did not use the proxy: ANTHROPIC_BASE_URL was set to the proxy origin and Claude answered without sending a request"
 fi
 # count_tokens is /v1/messages/count_tokens and does not match this pattern.
 model_ok=$(count_matches \

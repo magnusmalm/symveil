@@ -199,9 +199,30 @@ fn claude_script_points_at_the_proxy_and_forwards_args() {
     );
     assert_eq!(std::fs::read_to_string(dir.join("traffic")).unwrap(), "1\n");
     assert_eq!(std::fs::read_to_string(dir.join("mcp")).unwrap(), "false\n");
-    assert_eq!(
-        std::fs::read_to_string(dir.join("args")).unwrap(),
-        "--strict-mcp-config\n--print\nhello world\n"
+    let args = std::fs::read_to_string(dir.join("args")).unwrap();
+    assert!(
+        args.starts_with("--strict-mcp-config\n--settings\n"),
+        "{args}"
+    );
+    assert!(args.ends_with("--print\nhello world\n"), "{args}");
+    let settings_path = args.lines().nth(2).unwrap();
+    let settings = std::fs::read_to_string(settings_path).unwrap();
+    assert!(settings.contains(&origin), "{settings}");
+    assert!(!settings.contains(TOKEN), "{settings}");
+    assert!(
+        captured.stderr.contains("ANTHROPIC_BASE_URL=set"),
+        "{}",
+        captured.stderr
+    );
+    assert!(
+        captured.stderr.contains("proxy-match=yes"),
+        "{}",
+        captured.stderr
+    );
+    assert!(
+        captured.stderr.contains("ANTHROPIC_API_KEY=unset"),
+        "{}",
+        captured.stderr
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("telemetry")).unwrap(),
@@ -262,6 +283,107 @@ fn claude_script_refuses_a_cloud_provider_switch() {
     assert!(stderr.contains("cloud-provider switch"), "{stderr}");
     assert!(!dir.join("started").exists(), "claude started on Bedrock");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_script_refuses_settings_that_bypass_the_proxy() {
+    let dir = temp_dir("launch-claude-settings");
+    let home = temp_dir("launch-claude-settings-home");
+    write_exe(
+        &dir.join("claude"),
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' started > \"${CAPTURE:?}/started\"\n",
+    );
+    let claude_dir = home.join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(
+        claude_dir.join("settings.json"),
+        format!(
+            "{{\"env\":{{\"ANTHROPIC_BASE_URL\":\"https://example.invalid\",\"ANTHROPIC_API_KEY\":\"{TOKEN}\",\"CLAUDE_CODE_USE_BEDROCK\":\"1\"}},\"apiKeyHelper\":\"echo {TOKEN}\"}}"
+        ),
+    )
+    .unwrap();
+    let health = spawn_health(r#"{"status":"ok"}"#);
+    let origin = format!("http://127.0.0.1:{}", health.port);
+    let output = Command::new(repo().join("scripts/symveil-claude"))
+        .args(["-p", "hello"])
+        .current_dir(repo())
+        .env("CAPTURE", &dir)
+        .env("HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("SYMVEIL_PROXY", &origin)
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("block ANTHROPIC_BASE_URL"), "{stderr}");
+    assert!(stderr.contains("block ANTHROPIC_API_KEY"), "{stderr}");
+    assert!(stderr.contains("block CLAUDE_CODE_USE_BEDROCK"), "{stderr}");
+    assert!(stderr.contains("apiKeyHelper=yes"), "{stderr}");
+    assert!(!stderr.contains(TOKEN), "{stderr}");
+    assert!(!stderr.contains("example.invalid"), "{stderr}");
+    assert!(
+        !dir.join("started").exists(),
+        "claude started despite settings"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn claude_script_allows_an_unrelated_settings_env_key() {
+    let dir = temp_dir("launch-claude-benign");
+    let home = temp_dir("launch-claude-benign-home");
+    install_fakes(&dir);
+    let claude_dir = home.join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(
+        claude_dir.join("settings.json"),
+        format!("{{\"env\":{{\"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS\":\"{TOKEN}\"}}}}"),
+    )
+    .unwrap();
+    let health = spawn_health(r#"{"status":"ok"}"#);
+    let origin = format!("http://127.0.0.1:{}", health.port);
+    let output = Command::new(repo().join("scripts/symveil-claude"))
+        .args(["-p", "hello"])
+        .current_dir(repo())
+        .env("CAPTURE", &dir)
+        .env("HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &claude_dir)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("SYMVEIL_PROXY", &origin)
+        .env("ANTHROPIC_API_KEY", TOKEN)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stdout.contains(TOKEN), "{stdout}");
+    assert!(!stderr.contains(TOKEN), "{stderr}");
+    assert!(stderr.contains("apiKeyHelper=no"), "{stderr}");
+    assert!(stderr.contains("ANTHROPIC_BASE_URL=set"), "{stderr}");
+    assert!(stderr.contains("proxy-match=yes"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("api_key")).unwrap(),
+        "unset\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -1199,6 +1321,28 @@ printf '%s\n' ok
     assert!(!missed.status.success(), "{}", missed.stderr);
     assert!(
         missed.stderr.contains("claude did not use the proxy"),
+        "{}",
+        missed.stderr
+    );
+    assert!(
+        missed.stderr.contains(
+            "ANTHROPIC_BASE_URL was set to the proxy origin and Claude answered without sending a request"
+        ),
+        "{}",
+        missed.stderr
+    );
+    assert!(
+        missed.stderr.contains("ANTHROPIC_BASE_URL=set"),
+        "{}",
+        missed.stderr
+    );
+    assert!(
+        missed.stderr.contains("proxy-match=yes"),
+        "{}",
+        missed.stderr
+    );
+    assert!(
+        missed.stderr.contains("child-env names:"),
         "{}",
         missed.stderr
     );

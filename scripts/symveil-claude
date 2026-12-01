@@ -8,11 +8,12 @@
 # Anthropic base URL is this proxy, and Login method names the claude.ai
 # account. An API key, Auth token, or apiKeyHelper line means it is not.
 #
-# Sets ANTHROPIC_BASE_URL to the proxy origin (no /v1 suffix). Claude Code
-# posts /v1/messages and /v1/messages/count_tokens there for the main turn,
-# subagents, compaction, and auxiliary calls such as titles and summaries.
-# The OAuth bearer is Authorization. anthropic-beta carries the OAuth
-# capability and must be forwarded unchanged.
+# Sets ANTHROPIC_BASE_URL in the process environment and in a one-session
+# --settings file. The smoke prints the variable names it handed to claude
+# and refuses to start when that variable is missing. A live Claude Code
+# 2.1.333 subscription run still answered without sending a request to the
+# proxy. Docs say a base URL alone keeps the claude.ai login and routes
+# model calls through it. That run did not.
 #
 # CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC also covers auto-updates,
 # telemetry, error reporting, and feature-flag fetches. The named variables
@@ -23,6 +24,78 @@
 # SYMVEIL_HOST and SYMVEIL_PORT default to 127.0.0.1 and 8787.
 # SYMVEIL_PROXY sets the origin in one value and has no /v1 suffix.
 set -eu
+
+# Names and yes/no only. A settings value is never printed.
+symveil_scan_settings() {
+  label=$1
+  file=$2
+  if [ ! -e "$file" ]; then
+    echo "symveil-claude: settings ${label}: absent" >&2
+    return 0
+  fi
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    echo "symveil-claude: settings ${label}: unreadable; not starting claude" >&2
+    exit 1
+  fi
+  size=$(wc -c < "$file" | tr -d ' ')
+  if [ "$size" -gt 2097152 ]; then
+    echo "symveil-claude: settings ${label}: larger than 2MB; not starting claude" >&2
+    exit 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "symveil-claude: python3 is required to inspect ${label}; not starting claude" >&2
+    exit 1
+  fi
+  report=$(python3 - "$file" << 'PY'
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception:
+    print("invalid")
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    print("invalid")
+    raise SystemExit(0)
+helper = data.get("apiKeyHelper")
+print("apiKeyHelper=" + ("yes" if isinstance(helper, str) and helper else "no"))
+env = data.get("env")
+if env is None:
+    env = {}
+if not isinstance(env, dict):
+    print("invalid")
+    raise SystemExit(0)
+blocking = {
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+}
+for name in sorted(env):
+    if not isinstance(name, str):
+        continue
+    if name in blocking or name.startswith("CLAUDE_CODE_USE_"):
+        print("block " + name)
+    elif name.startswith("ANTHROPIC_"):
+        print("env " + name)
+PY
+)
+  if printf '%s\n' "$report" | grep -q '^invalid$'; then
+    echo "symveil-claude: settings ${label}: not valid JSON; not starting claude" >&2
+    exit 1
+  fi
+  printf '%s\n' "$report" | while IFS= read -r line; do
+    if [ -n "$line" ]; then
+      echo "symveil-claude: settings ${label}: ${line}" >&2
+    fi
+  done
+  if printf '%s\n' "$report" | grep -q '^block '; then
+    echo "symveil-claude: settings ${label} sets a base URL, API credential, or provider switch; not starting claude" >&2
+    exit 1
+  fi
+}
 
 if [ -n "${CLAUDE_CODE_USE_BEDROCK:-}${CLAUDE_CODE_USE_VERTEX:-}${CLAUDE_CODE_USE_FOUNDRY:-}${CLAUDE_CODE_USE_ANTHROPIC_AWS:-}" ]; then
   echo "symveil-claude: a cloud-provider switch is set. Unset CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_USE_VERTEX, CLAUDE_CODE_USE_FOUNDRY, and CLAUDE_CODE_USE_ANTHROPIC_AWS so the claude.ai subscription is used." >&2
@@ -47,4 +120,52 @@ export ENABLE_CLAUDEAI_MCP_SERVERS=false
 export CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1
 export CLAUDE_CODE_DISABLE_ARTIFACT=1
 
-exec claude --strict-mcp-config "$@"
+config_home=${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}
+symveil_scan_settings "user" "${config_home}/settings.json"
+symveil_scan_settings "user-local" "${config_home}/settings.local.json"
+symveil_scan_settings "project" ".claude/settings.json"
+symveil_scan_settings "project-local" ".claude/settings.local.json"
+symveil_scan_settings "managed" "/etc/claude-code/managed-settings.json"
+symveil_scan_settings "managed-macos" "/Library/Application Support/ClaudeCode/managed-settings.json"
+
+if [ -z "${ANTHROPIC_BASE_URL:-}" ] || [ "${ANTHROPIC_BASE_URL}" != "${symveil_proxy}" ]; then
+  echo "symveil-claude: child-env ANTHROPIC_BASE_URL=unset proxy-match=no" >&2
+  echo "symveil-claude: ANTHROPIC_BASE_URL was not set to the proxy origin; not starting claude" >&2
+  exit 1
+fi
+
+case $symveil_proxy in
+  *\"*|*\\*)
+    echo "symveil-claude: proxy URL cannot be written into session settings; not starting claude" >&2
+    exit 1
+    ;;
+esac
+if [ -n "${SYMVEIL_SESSION_SETTINGS:-}" ]; then
+  session_settings=$SYMVEIL_SESSION_SETTINGS
+else
+  session_dir=$(mktemp -d "${TMPDIR:-/tmp}/symveil-claude.XXXXXX")
+  chmod 700 "$session_dir"
+  session_settings=${session_dir}/settings.json
+fi
+printf '%s\n' "{\"env\":{\"ANTHROPIC_BASE_URL\":\"${symveil_proxy}\"}}" > "$session_settings"
+chmod 600 "$session_settings"
+
+if [ -n "${ANTHROPIC_API_KEY+x}" ]; then
+  api_state='set'
+else
+  api_state='unset'
+fi
+if [ -n "${ANTHROPIC_AUTH_TOKEN+x}" ]; then
+  auth_state='set'
+else
+  auth_state='unset'
+fi
+names=$(env | awk -F= '
+  $1 ~ /^(ANTHROPIC_|CLAUDE_CODE_|DISABLE_|ENABLE_CLAUDEAI_|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|SYMVEIL_)/ {
+    printf "%s ", $1
+  }
+')
+echo "symveil-claude: child-env ANTHROPIC_BASE_URL=set ANTHROPIC_API_KEY=${api_state} ANTHROPIC_AUTH_TOKEN=${auth_state} proxy-match=yes" >&2
+echo "symveil-claude: child-env names: ${names}" >&2
+
+exec claude --strict-mcp-config --settings "$session_settings" "$@"
