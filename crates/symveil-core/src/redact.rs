@@ -113,6 +113,27 @@ fn join_path(parent: &str, piece: &str) -> String {
     }
 }
 
+/// Opaque blobs a provider issued. The client has to send them back
+/// byte-identical, and they are not text a person wrote.
+///
+/// Base64 uses `+`, `/`, and `=`. Those are word boundaries, so a short
+/// keyword can match inside the blob by chance. The exemption is this
+/// allowlist, not a check for a base64-looking string. Thinking text, tool
+/// names, summaries, metadata, and every other sealed field stay on the
+/// refusal check.
+fn provider_issued_blob(parent_type: Option<&str>, key: &str) -> bool {
+    matches!(
+        (parent_type, key),
+        // Anthropic thinking block. `signature` is the model's base64 blob.
+        (Some("thinking"), "signature")
+            // Anthropic redacted-thinking payload. Other `data` fields stay checked.
+            | (Some("redacted_thinking"), "data")
+            // OpenAI reasoning ciphertext. An include entry such as
+            // "reasoning.encrypted_content" is a different field.
+            | (Some("reasoning"), "encrypted_content")
+    )
+}
+
 fn element_node(kind: Node) -> Node {
     match kind {
         Node::Tools => Node::Tool,
@@ -639,7 +660,11 @@ impl Engine {
     }
 
     fn collect_sealed_map(&mut self, map: &serde_json::Map<String, Value>, path: &str) {
+        let parent_type = map.get("type").and_then(Value::as_str);
         for (key, child) in map {
+            if provider_issued_blob(parent_type, key) {
+                continue;
+            }
             let child_path = join_path(path, key);
             self.collect_sealed(child, &child_path);
         }
@@ -727,6 +752,9 @@ impl Engine {
             self.collect_sealed_map(map, path);
             return Ok(());
         }
+        // Read before the loop removes keys. The blob allowlist is keyed by
+        // the parent object's type, not by the string's shape.
+        let parent_type = map.get("type").and_then(Value::as_str).map(str::to_owned);
         let keep_keys = matches!(kind, Node::SchemaProps);
         let seal = matches!(kind, Node::Text | Node::ToolInput);
         let keys: Vec<String> = map.keys().cloned().collect();
@@ -741,6 +769,11 @@ impl Engine {
                 self.redact_key(&key)?
             };
             hits.extend(key_hits);
+            if provider_issued_blob(parent_type.as_deref(), &key) {
+                // Provider ciphertext stays byte-identical and is not a term hit.
+                rebuilt.push((redacted_key, child));
+                continue;
+            }
             if matches!(child_kind, Node::Frozen) {
                 self.collect_sealed(&child, &child_path);
                 rebuilt.push((redacted_key, child));
@@ -2077,6 +2110,148 @@ mod tests {
         });
         let (out, _) = keywords
             .redact_bytes(&serde_json::to_vec(&prose).unwrap())
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(term), "{text}");
+    }
+
+    #[test]
+    fn a_provider_blob_with_a_keyword_shaped_run_is_forwarded() {
+        // Five characters, the length that matched inside a real thinking
+        // signature. `+` and `/` are base64 word boundaries. The string is
+        // synthetic and is not a credential.
+        let term = "qvark";
+        let signature = format!("EqoBCkgI+{term}/ARABGA==");
+        let redacted = format!("xx/{term}+yy==");
+        let encrypted = format!("ab+{term}/cd==");
+        let mut keywords = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec![term.into()],
+            ..RedactSection::default()
+        });
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": "ordinary thought",
+                        "signature": signature
+                    },
+                    {"type": "redacted_thinking", "data": redacted}
+                ]
+            }],
+            "input": [{
+                "type": "reasoning",
+                "id": "rs_synthetic",
+                "encrypted_content": encrypted,
+                "summary": [{"type": "summary_text", "text": "plain summary"}]
+            }]
+        });
+        let (out, _) = keywords
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["messages"][0]["content"][0]["signature"], signature);
+        assert_eq!(
+            value["messages"][0]["content"][0]["thinking"],
+            "ordinary thought"
+        );
+        assert_eq!(value["messages"][0]["content"][1]["data"], redacted);
+        assert_eq!(value["input"][0]["encrypted_content"], encrypted);
+        let raw = String::from_utf8(out).unwrap();
+        assert!(raw.contains(&signature), "{raw}");
+        assert!(raw.contains(&redacted), "{raw}");
+        assert!(raw.contains(&encrypted), "{raw}");
+
+        // The same run in a readable field is still a refusal. A base64
+        // shape is not an exemption.
+        let thinking_text = format!("EqoB+{term}/Ckg==");
+        let readable = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "assistant",
+                "content": [{
+                    "type": "thinking",
+                    "thinking": thinking_text,
+                    "signature": signature
+                }]
+            }]
+        });
+        let err = keywords
+            .redact_bytes(&serde_json::to_vec(&readable).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("messages.0.content.0.thinking"), "{err}");
+        assert!(!err.contains("signature"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let tool_name = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"name": term, "description": "runs things"}]
+        });
+        let err = keywords
+            .redact_bytes(&serde_json::to_vec(&tool_name).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tools.0.name"), "{err}");
+        assert!(err.contains("non-text"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let noted = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "metadata": {"note": format!("EqoB+{term}/Ckg==")}
+        });
+        let err = keywords
+            .redact_bytes(&serde_json::to_vec(&noted).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("metadata.note"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        // The ciphertext on the same object stays exempt. The summary is readable.
+        let summary = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "input": [{
+                "type": "reasoning",
+                "encrypted_content": encrypted,
+                "summary": [{"type": "summary_text", "text": format!("see {term}")}]
+            }]
+        });
+        let err = keywords
+            .redact_bytes(&serde_json::to_vec(&summary).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("input.0.summary.0.text"), "{err}");
+        assert!(!err.contains("encrypted_content"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        // `data` on a document is readable and is still masked.
+        let document = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "document",
+                    "source": {
+                        "type": "text",
+                        "media_type": "text/plain",
+                        "data": format!("see {term} here")
+                    }
+                }]
+            }]
+        });
+        let (out, _) = keywords
+            .redact_bytes(&serde_json::to_vec(&document).unwrap())
             .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains(term), "{text}");
