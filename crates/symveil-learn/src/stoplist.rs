@@ -685,6 +685,15 @@ const WORDS: &[&str] = &[
     "hxx",
     "cc",
     "hh",
+    // Chat and Responses field names. A name term equal to one of these
+    // rewrites the JSON key or the value xAI matches on.
+    "assistant",
+    "content",
+    "model",
+    "role",
+    "system",
+    "text",
+    "tools",
 ];
 
 const COMMON: &[&str] = &[
@@ -812,7 +821,27 @@ mod tests {
     #[test]
     fn keywords_and_ordinary_code_words_are_stopped() {
         for word in [
-            "fn", "return", "String", "impl", "class", "function", "TODO", "null",
+            "fn",
+            "return",
+            "String",
+            "impl",
+            "class",
+            "function",
+            "TODO",
+            "null",
+            "type",
+            "role",
+            "content",
+            "text",
+            "message",
+            "system",
+            "input",
+            "user",
+            "assistant",
+            "model",
+            "name",
+            "tools",
+            "output",
         ] {
             assert!(is_stopped(word), "{word}");
         }

@@ -285,6 +285,37 @@ impl SecretSet {
         self.collect(text, true)
     }
 
+    /// A builtin secret whose reported span is the entire string.
+    ///
+    /// User rules and learned literals are not considered. A capture group
+    /// that is only part of the match does not count: the span has to be the
+    /// whole text. Callers use this for JSON object keys, where a shorter
+    /// match must not rename the key.
+    pub fn whole_text_builtin(&self, text: &str) -> Option<SecretHit> {
+        if text.is_empty() {
+            return None;
+        }
+        for rule in self.rules.iter().take(BUILTINS.len()) {
+            for caps in rule.regex.captures_iter(text) {
+                let Some((start, end, value)) = secret_span(&caps, &rule.groups) else {
+                    continue;
+                };
+                if start != 0 || end != text.len() {
+                    continue;
+                }
+                if rule.filter_low_signal && is_low_signal(&rule.name, value) {
+                    continue;
+                }
+                return Some(SecretHit {
+                    start,
+                    end,
+                    rule: rule.name.clone(),
+                });
+            }
+        }
+        None
+    }
+
     fn collect(&self, text: &str, use_prefilter: bool) -> Vec<SecretHit> {
         let mut hits = Vec::new();
         let matched = if use_prefilter {
@@ -700,6 +731,20 @@ mod tests {
     fn aws_example_key_is_a_builtin_secret() {
         let hits = scan_secrets("export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE");
         assert!(hits.iter().any(|hit| hit.rule == "aws-access-key-id"));
+    }
+
+    #[test]
+    fn a_builtin_covers_a_json_key_only_when_it_is_the_whole_key() {
+        let set = SecretSet::compile(&[]).unwrap();
+        let whole = set.whole_text_builtin("AKIAIOSFODNN7EXAMPLE").unwrap();
+        assert_eq!(whole.rule, "aws-access-key-id");
+        assert_eq!(whole.start, 0);
+        assert_eq!(whole.end, "AKIAIOSFODNN7EXAMPLE".len());
+        assert!(set
+            .whole_text_builtin("prefix_AKIAIOSFODNN7EXAMPLE")
+            .is_none());
+        assert!(set.whole_text_builtin("content").is_none());
+        assert!(set.whole_text_builtin("type").is_none());
     }
 
     #[test]

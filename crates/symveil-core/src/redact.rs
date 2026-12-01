@@ -7,7 +7,7 @@ use symveil_detect::aws::boundary_parts;
 use crate::binary::{self, BinaryNote};
 use crate::category::Category;
 use crate::config::{Action, BinaryMode, Mode, RedactSection};
-use crate::masker::{Boundary, Candidate, Masker};
+use crate::masker::{Boundary, Candidate, Masker, PRI_SECRET};
 use crate::names::NameMasker;
 use crate::paths::PathMasker;
 use crate::pii::PiiMasker;
@@ -257,24 +257,40 @@ impl Engine {
         })
     }
 
-    /// Scan a JSON object key. `type` and `role` stay, so a Responses input
-    /// item keeps the fields xAI requires. Every other key is scanned the
-    /// same way as a string value.
+    /// Scan a JSON object key.
+    ///
+    /// Learned name terms and vault literals never rename a key. A key is
+    /// masked only when a builtin secret rule matches the whole key, such as
+    /// an AWS access key id used as the field name. A secret inside a longer
+    /// key stays, because replacing a prefix would drop the field. String
+    /// values are still scanned in full.
     fn redact_key(&mut self, key: &str) -> Result<(String, Vec<Hit>)> {
-        if key == "type" || key == "role" {
+        let Some(found) = crate::secrets::builtin_whole_key(key) else {
             return Ok((key.to_string(), Vec::new()));
+        };
+        let action = self.resolve(Category::Secret, Some(found.rule.as_str()));
+        let span = Span {
+            start: 0,
+            end: key.len(),
+            priority: PRI_SECRET,
+            category: Category::Secret,
+            rule: Some(found.rule),
+            action,
+        };
+        if action == Action::Block {
+            return Ok((key.to_string(), vec![hit_from_span(key, &span)]));
         }
-        self.redact_str(key)
+        self.apply(key, &[span])
     }
 
     /// Object keys are scanned, and a string value is also tried in its key's
     /// assignment context so `"password": "…"` matches the same rule as text.
     ///
-    /// `type` and `role` are never renamed. xAI treats an input item with no
-    /// `type` as a message and then requires `role`. A learned term or a short
-    /// vault literal that matches those words would otherwise delete the
-    /// fields and every Responses call would come back 422. A secret used as
-    /// some other key is still masked.
+    /// A learned term or a vault literal must not rename the key. xAI treats
+    /// an input item with no `type` as a message and then requires `role` and
+    /// `content`. Renaming any of those fields, or any other field, makes the
+    /// body fail to deserialize. A builtin secret that is the entire key is
+    /// still masked.
     fn redact_object(
         &mut self,
         map: &mut serde_json::Map<String, Value>,
@@ -964,17 +980,15 @@ mod tests {
         );
     }
 
-    /// Grok Build's session-title call and a later chat turn. The shapes are
-    /// the public Responses items: a message carries `type` and `role`, a
-    /// reasoning item carries `type` and no `role`, and a function call
-    /// carries `type` and no `role`. Learned terms and a one-character vault
-    /// literal that match `type` and `role` must not rename those keys.
+    /// Grok Build's session-title call and a later chat turn. Learned terms
+    /// for the Responses field names must not rename keys or the values xAI
+    /// matches on. A secret inside a string value is still masked.
     #[test]
-    fn responses_type_and_role_survive_terms_that_match_the_keys() {
+    fn responses_fields_survive_schema_words_learned_as_name_terms() {
         let mut engine = engine(RedactSection {
             internal_domains: Vec::new(),
             names: NamesSection {
-                terms: vec!["type".into(), "role".into()],
+                terms: schema_words(),
                 ..NamesSection::default()
             },
             ..RedactSection::default()
@@ -1034,7 +1048,11 @@ mod tests {
                     "content": [{"type": "reasoning_text", "text": "raw thought"}],
                     "encrypted_content": "enc-synthetic"
                 },
-                {"type": "message", "role": "assistant", "content": "hi"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hi"}]
+                },
                 {
                     "type": "function_call",
                     "call_id": "call_synthetic",
@@ -1045,8 +1063,20 @@ mod tests {
                     "type": "function_call_output",
                     "call_id": "call_synthetic",
                     "output": "hi"
+                },
+                {"role": "user", "content": "plain question"}
+            ],
+            "tools": [{
+                "type": "function",
+                "name": "run_terminal_command",
+                "description": "Run a command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": {"type": "string"}
+                    }
                 }
-            ]
+            }]
         });
         for (label, body) in [("title", title), ("chat", chat)] {
             let raw = serde_json::to_vec(&body).unwrap();
@@ -1101,6 +1131,102 @@ mod tests {
         assert_eq!(value["role"], "sys");
         assert_eq!(value["id"], "ok");
         assert_eq!(value["qty"], "ok");
+    }
+
+    #[test]
+    fn a_name_term_redacts_values_and_does_not_rename_the_key() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            names: NamesSection {
+                terms: vec!["Exempla".into()],
+                ..NamesSection::default()
+            },
+            ..RedactSection::default()
+        });
+        let body = br#"{"Exempla":"kept","note":"Exempla widget"}"#;
+        let (out, _) = engine.redact_bytes(body).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["Exempla"], "kept");
+        let note = value["note"].as_str().unwrap();
+        assert!(!note.contains("Exempla"), "{note}");
+    }
+
+    #[test]
+    fn a_vault_literal_redacts_values_and_does_not_rename_the_key() {
+        let mut vault = Vault::ephemeral();
+        vault
+            .assign("content", Category::Secret, Some("word-literal".into()))
+            .unwrap();
+        let mut engine = Engine::new(
+            vault,
+            &RedactSection {
+                internal_domains: Vec::new(),
+                ..RedactSection::default()
+            },
+        )
+        .unwrap();
+        let body = br#"{"content":"kept-value","note":"see content here","type":"message"}"#;
+        let (out, _) = engine.redact_bytes(body).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["content"], "kept-value");
+        assert_eq!(value["type"], "message");
+        let note = value["note"].as_str().unwrap();
+        assert!(!note.contains("content"), "{note}");
+    }
+
+    #[test]
+    fn a_user_secret_rule_does_not_rename_a_json_key() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            secrets: vec![SecretRule {
+                name: "widget-token".into(),
+                regex: "n0t-a-token-db-pass".into(),
+                action: None,
+            }],
+            ..RedactSection::default()
+        });
+        let body = br#"{"n0t-a-token-db-pass":"kept","note":"use n0t-a-token-db-pass"}"#;
+        let (out, _) = engine.redact_bytes(body).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["n0t-a-token-db-pass"], "kept");
+        let note = value["note"].as_str().unwrap();
+        assert!(!note.contains("n0t-a-token-db-pass"), "{note}");
+    }
+
+    #[test]
+    fn a_builtin_secret_inside_a_longer_json_key_is_not_rewritten() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            ..RedactSection::default()
+        });
+        let body = br#"{"prefix_AKIAIOSFODNN7EXAMPLE":"kept","note":"plain"}"#;
+        let (out, _) = engine.redact_bytes(body).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["prefix_AKIAIOSFODNN7EXAMPLE"], "kept");
+        assert_eq!(value["note"], "plain");
+        assert!(value.get("AKIAIOSFODNN7EXAMPLE").is_none());
+    }
+
+    fn schema_words() -> Vec<String> {
+        [
+            "type",
+            "role",
+            "content",
+            "text",
+            "message",
+            "system",
+            "input",
+            "user",
+            "assistant",
+            "model",
+            "name",
+            "tools",
+            "function",
+            "output",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
     }
 
     fn assert_fields_except_secrets(before: &Value, after: &Value) {

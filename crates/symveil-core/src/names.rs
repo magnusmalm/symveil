@@ -61,7 +61,11 @@ pub struct NameMasker {
 impl NameMasker {
     pub fn compile(names: &NamesSection) -> Result<Self> {
         validate(names)?;
-        let letters: Vec<Vec<char>> = names.terms.iter().map(|term| term_letters(term)).collect();
+        let letters: Vec<Vec<char>> = names
+            .terms
+            .iter()
+            .filter_map(|term| kept_term_letters(term))
+            .collect();
         let people = names
             .people
             .iter()
@@ -389,6 +393,41 @@ fn term_letters(term: &str) -> Vec<char> {
         .collect()
 }
 
+/// API field names and the ordinary words that sit in those fields.
+///
+/// A learned file can already list them. Matching `content` or `message`
+/// rewrites a Responses body, so they are not installed as name terms.
+/// `symveil learn` also refuses to store them. A longer company term is kept.
+fn kept_term_letters(term: &str) -> Option<Vec<char>> {
+    let letters = term_letters(term);
+    if schema_name_term(&letters) {
+        None
+    } else {
+        Some(letters)
+    }
+}
+
+fn schema_name_term(letters: &[char]) -> bool {
+    let word: String = letters.iter().collect();
+    matches!(
+        word.as_str(),
+        "assistant"
+            | "content"
+            | "function"
+            | "input"
+            | "message"
+            | "model"
+            | "name"
+            | "output"
+            | "role"
+            | "system"
+            | "text"
+            | "tools"
+            | "type"
+            | "user"
+    )
+}
+
 fn start_boundary(chars: &[(usize, char)], index: usize) -> bool {
     index == 0 || !chars[index - 1].1.is_alphanumeric()
 }
@@ -593,6 +632,45 @@ mod tests {
             people: vec!["Ren Testdotter".into()],
             ..NamesSection::default()
         }
+    }
+
+    #[test]
+    fn schema_words_are_not_installed_as_name_terms() {
+        let mut terms = vec!["Exempla".into()];
+        for word in [
+            "type",
+            "role",
+            "content",
+            "text",
+            "message",
+            "system",
+            "input",
+            "user",
+            "assistant",
+            "model",
+            "name",
+            "tools",
+            "function",
+            "output",
+        ] {
+            terms.push(word.into());
+            terms.push(word.to_ascii_uppercase());
+        }
+        let sentence = "type role content text message system input user assistant model name tools function output Exempla";
+        let out = masked(
+            NamesSection {
+                terms,
+                ..NamesSection::default()
+            },
+            sentence,
+        );
+        for word in sentence
+            .split_whitespace()
+            .filter(|word| *word != "Exempla")
+        {
+            assert!(out.contains(word), "{out}");
+        }
+        assert!(!out.contains("Exempla"), "{out}");
     }
 
     #[test]
@@ -858,7 +936,11 @@ mod tests {
     }
 
     fn legacy_collect(names: &NamesSection, text: &str) -> Vec<(usize, usize, String)> {
-        let terms: Vec<Vec<char>> = names.terms.iter().map(|term| term_letters(term)).collect();
+        let terms: Vec<Vec<char>> = names
+            .terms
+            .iter()
+            .filter_map(|term| kept_term_letters(term))
+            .collect();
         let people: Vec<Vec<Vec<char>>> = names
             .people
             .iter()

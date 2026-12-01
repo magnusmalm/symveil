@@ -1,13 +1,14 @@
 //! Grok Build session-title and chat calls on the Responses API.
 //!
 //! xAI rejects an input item that has no `type` and no `role`: with no `type`
-//! the item is a message, and a message requires `role`. These fixtures follow
-//! the public grok client: a message has both fields, and a reasoning item or
-//! a function call has `type` and no `role`. Learned terms for the words
-//! `type` and `role` are installed so object-key redaction would rename those
-//! fields. A byte-copying hop sits in front of the validator, the same role
-//! the capture forwarder has. The validator answers 422 when an item is not
-//! valid.
+//! the item is a message, and a message requires `role` and `content`. These
+//! fixtures follow the public grok client: a message has `type` and `role`, a
+//! content part is `input_text` or `output_text`, and a reasoning item or a
+//! function call has `type` and no `role`. The learned list is the generic
+//! words that match those keys. A byte-copying hop sits in front of the
+//! validator, the same role the capture forwarder has. The validator answers
+//! 422 when an item is not valid. Every field that is not the planted secret
+//! must stay byte for byte.
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -49,7 +50,7 @@ async fn grok_responses_items_keep_type_and_role_through_the_proxy() {
         &RedactSection {
             internal_domains: Vec::new(),
             names: NamesSection {
-                terms: vec!["type".into(), "role".into()],
+                terms: schema_words(),
                 ..NamesSection::default()
             },
             ..RedactSection::default()
@@ -183,7 +184,11 @@ fn chat_body() -> Value {
                 "content": [{"type": "reasoning_text", "text": "raw thought"}],
                 "encrypted_content": "enc-synthetic"
             },
-            {"type": "message", "role": "assistant", "content": "hi"},
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hi"}]
+            },
             {
                 "type": "function_call",
                 "call_id": "call_synthetic",
@@ -194,9 +199,43 @@ fn chat_body() -> Value {
                 "type": "function_call_output",
                 "call_id": "call_synthetic",
                 "output": "hi"
+            },
+            {"role": "user", "content": "plain question"}
+        ],
+        "tools": [{
+            "type": "function",
+            "name": "run_terminal_command",
+            "description": "Run a command",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cmd": {"type": "string"}
+                }
             }
-        ]
+        }]
     })
+}
+
+fn schema_words() -> Vec<String> {
+    [
+        "type",
+        "role",
+        "content",
+        "text",
+        "message",
+        "system",
+        "input",
+        "user",
+        "assistant",
+        "model",
+        "name",
+        "tools",
+        "function",
+        "output",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
 fn validate_responses(body: &Value) -> Option<String> {
@@ -214,7 +253,33 @@ fn validate_responses(body: &Value) -> Option<String> {
             return Some(error);
         }
     }
+    if let Some(tools) = body.get("tools") {
+        let Some(items) = tools.as_array() else {
+            return Some("tools is not an array".to_string());
+        };
+        for (index, tool) in items.iter().enumerate() {
+            if let Some(error) = validate_tool(index, tool) {
+                return Some(error);
+            }
+        }
+    }
     None
+}
+
+fn validate_tool(index: usize, tool: &Value) -> Option<String> {
+    let Some(object) = tool.as_object() else {
+        return Some(format!("tools[{index}]: invalid tool"));
+    };
+    match object.get("type").and_then(Value::as_str) {
+        Some("function") => {
+            if object.get("name").and_then(Value::as_str).is_none() {
+                return Some(format!("tools[{index}]: missing field `name`"));
+            }
+            None
+        }
+        Some(other) => Some(format!("tools[{index}]: unknown type {other}")),
+        None => Some(format!("tools[{index}]: missing field `type`")),
+    }
 }
 
 fn validate_item(index: usize, item: &Value) -> Option<String> {
@@ -228,16 +293,24 @@ fn validate_item(index: usize, item: &Value) -> Option<String> {
                     "input[{index}]: invalid item (no `type`, so it must be a message): missing field `role`"
                 ));
             }
-            if !object.contains_key("content") {
-                return Some(format!("input[{index}]: missing field `content`"));
+            let Some(content) = object.get("content") else {
+                return Some(format!(
+                    "input[{index}]: invalid item (no `type`, so it must be a message): missing field `content`"
+                ));
+            };
+            if let Some(error) = validate_message_content(index, content) {
+                return Some(error);
             }
         }
         Some("message") => {
             if object.get("role").and_then(Value::as_str).is_none() {
                 return Some(format!("input[{index}]: missing field `role`"));
             }
-            if !object.contains_key("content") {
+            let Some(content) = object.get("content") else {
                 return Some(format!("input[{index}]: missing field `content`"));
+            };
+            if let Some(error) = validate_message_content(index, content) {
+                return Some(error);
             }
         }
         Some("function_call") => {
@@ -258,8 +331,59 @@ fn validate_item(index: usize, item: &Value) -> Option<String> {
             if !object.contains_key("id") {
                 return Some(format!("input[{index}]: missing field `id`"));
             }
+            if let Some(content) = object.get("content") {
+                if let Some(error) = validate_parts(index, "content", content) {
+                    return Some(error);
+                }
+            }
+            if let Some(summary) = object.get("summary") {
+                if let Some(error) = validate_parts(index, "summary", summary) {
+                    return Some(error);
+                }
+            }
         }
         Some(other) => return Some(format!("input[{index}]: unknown type {other}")),
+    }
+    None
+}
+
+fn validate_message_content(index: usize, content: &Value) -> Option<String> {
+    match content {
+        Value::String(_) => None,
+        Value::Array(_) => validate_parts(index, "content", content),
+        _ => Some(format!("input[{index}]: content is not text or parts")),
+    }
+}
+
+fn validate_parts(index: usize, label: &str, value: &Value) -> Option<String> {
+    let Some(parts) = value.as_array() else {
+        return Some(format!("input[{index}]: {label} is not an array"));
+    };
+    for (part_index, part) in parts.iter().enumerate() {
+        let Some(object) = part.as_object() else {
+            return Some(format!(
+                "input[{index}].{label}[{part_index}]: invalid part"
+            ));
+        };
+        match object.get("type").and_then(Value::as_str) {
+            Some("input_text" | "output_text" | "text" | "reasoning_text" | "summary_text") => {
+                if object.get("text").and_then(Value::as_str).is_none() {
+                    return Some(format!(
+                        "input[{index}].{label}[{part_index}]: missing field `text`"
+                    ));
+                }
+            }
+            Some(other) => {
+                return Some(format!(
+                    "input[{index}].{label}[{part_index}]: unknown type {other}"
+                ));
+            }
+            None => {
+                return Some(format!(
+                    "input[{index}].{label}[{part_index}]: missing field `type`"
+                ));
+            }
+        }
     }
     None
 }
