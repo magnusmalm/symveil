@@ -8,6 +8,7 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use symveil_detect::learned::LearnedFile;
 use symveil_detect::literals::literal_pattern;
+use symveil_detect::vocabulary::{dropped_host_regex, dropped_symbol_regex};
 
 #[path = "config_lenient.rs"]
 mod lenient;
@@ -479,6 +480,10 @@ pub struct LearnedCounts {
     pub keeps: usize,
     /// Resume rows in the file. This is the decision count, not `terms`.
     pub decisions: usize,
+    /// Symbol, host, and domain rules present in the file that are not
+    /// enforced: common English, tool names, schema keywords, agent fields,
+    /// and very short tokens. The strings are not stored here.
+    pub common_words: usize,
 }
 
 impl LearnedCounts {
@@ -496,7 +501,6 @@ impl LearnedCounts {
         let mut counts = Self {
             terms: file.names.terms.len(),
             people: file.names.people.len(),
-            symbols: file.symbols.len(),
             keeps: file.allow.entries.len(),
             skips: file
                 .decisions
@@ -506,17 +510,40 @@ impl LearnedCounts {
             decisions: file.decisions.len(),
             ..Self::default()
         };
+        for rule in &file.symbols {
+            if dropped_symbol_regex(&rule.regex) {
+                counts.common_words += 1;
+            } else {
+                counts.symbols += 1;
+            }
+        }
         for rule in &file.secrets {
             match learned_rule_category(&rule.name) {
                 Some("email") => counts.emails += 1,
                 Some("ip") => counts.ips += 1,
-                Some("host") => counts.hosts += 1,
-                Some("domain") => counts.domains += 1,
-                Some("symbol") => counts.symbols += 1,
+                Some("host") => count_host(&mut counts, &rule.regex, false),
+                Some("domain") => count_host(&mut counts, &rule.regex, true),
+                Some("symbol") => {
+                    if dropped_symbol_regex(&rule.regex) {
+                        counts.common_words += 1;
+                    } else {
+                        counts.symbols += 1;
+                    }
+                }
                 Some(_) | None => counts.secrets += 1,
             }
         }
         counts
+    }
+}
+
+fn count_host(counts: &mut LearnedCounts, regex: &str, domain: bool) {
+    if dropped_host_regex(regex) {
+        counts.common_words += 1;
+    } else if domain {
+        counts.domains += 1;
+    } else {
+        counts.hosts += 1;
     }
 }
 
@@ -675,25 +702,48 @@ impl Config {
             .iter()
             .map(|rule| rule.name.clone())
             .collect();
-        for rule in file.secrets.iter().chain(file.symbols.iter()) {
-            if !names.insert(rule.name.clone()) {
-                anyhow::bail!(
-                    "learned rule `{}` uses the same name as a secret rule already in the config",
-                    rule.name
-                );
+        for rule in &file.symbols {
+            if dropped_symbol_regex(&rule.regex) {
+                continue;
             }
-            if literal_pattern(&rule.regex).is_none() {
-                Regex::new(&rule.regex).with_context(|| format!("learned rule `{}`", rule.name))?;
+            self.push_learned_rule(&mut names, &rule.name, &rule.regex)?;
+        }
+        for rule in &file.secrets {
+            let category = learned_rule_category(&rule.name);
+            if matches!(category, Some("symbol")) && dropped_symbol_regex(&rule.regex) {
+                continue;
             }
-            self.redact.secrets.push(SecretRule {
-                name: rule.name.clone(),
-                regex: rule.regex.clone(),
-                action: None,
-            });
+            if matches!(category, Some("host") | Some("domain")) && dropped_host_regex(&rule.regex)
+            {
+                continue;
+            }
+            self.push_learned_rule(&mut names, &rule.name, &rule.regex)?;
         }
         self.learned_counts = LearnedCounts::from_file(file);
         self.learned_loaded = true;
         self.validate()
+    }
+
+    fn push_learned_rule(
+        &mut self,
+        names: &mut HashSet<String>,
+        name: &str,
+        regex: &str,
+    ) -> Result<()> {
+        if !names.insert(name.to_string()) {
+            anyhow::bail!(
+                "learned rule `{name}` uses the same name as a secret rule already in the config"
+            );
+        }
+        if literal_pattern(regex).is_none() {
+            Regex::new(regex).with_context(|| format!("learned rule `{name}`"))?;
+        }
+        self.redact.secrets.push(SecretRule {
+            name: name.to_string(),
+            regex: regex.to_string(),
+            action: None,
+        });
+        Ok(())
     }
 
     fn merge_discovered_learned(&mut self, root: &Path) -> Result<()> {

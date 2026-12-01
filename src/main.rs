@@ -170,6 +170,11 @@ struct LearnArgs {
     /// Print scan progress even when this flag is the only progress switch.
     #[arg(long)]
     progress: bool,
+    /// Print file and category counts, including how many symbol, host, and
+    /// domain candidates are common words. Does not prompt or write a file,
+    /// and does not print the words.
+    #[arg(long)]
+    stats: bool,
 }
 
 #[derive(clap::Args)]
@@ -239,6 +244,7 @@ fn learn_options(args: LearnArgs) -> LearnOptions {
         progress,
         progress_tty: symveil_learn::stderr_is_tty(),
         slow_threshold: std::time::Duration::from_secs(2),
+        stats: args.stats,
     }
 }
 

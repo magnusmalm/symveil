@@ -11,3 +11,4 @@ pub mod learned;
 mod learned_fast;
 pub mod literals;
 pub mod secrets;
+pub mod vocabulary;

@@ -1386,7 +1386,7 @@ fn learned_line(learned: &LearnedView) -> String {
 
 fn counts_text(counts: &LearnedCounts) -> String {
     format!(
-        "decisions={} terms={} people={} secrets={} emails={} ips={} hosts={} domains={} symbols={} skips={} keeps={}",
+        "decisions={} terms={} people={} secrets={} emails={} ips={} hosts={} domains={} symbols={} skips={} keeps={} common_words={}",
         counts.decisions,
         counts.terms,
         counts.people,
@@ -1397,7 +1397,8 @@ fn counts_text(counts: &LearnedCounts) -> String {
         counts.domains,
         counts.symbols,
         counts.skips,
-        counts.keeps
+        counts.keeps,
+        counts.common_words
     )
 }
 
@@ -1418,6 +1419,7 @@ fn learned_json(report: &Report) -> Value {
         "symbols": counts.symbols,
         "skips": counts.skips,
         "keeps": counts.keeps,
+        "common_words": counts.common_words,
         "mode": report.learned_mode,
     })
 }

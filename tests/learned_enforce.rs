@@ -109,6 +109,69 @@ fn every_redact_decision_is_masked_and_counted() {
 }
 
 #[test]
+fn generic_symbols_and_hosts_are_not_installed() {
+    let decisions = vec![
+        decision(DecisionAction::Redact, LearnCategory::Symbol, "Bash"),
+        decision(DecisionAction::Redact, LearnCategory::Symbol, "Read"),
+        decision(DecisionAction::Redact, LearnCategory::Symbol, "mcp__x__y"),
+        decision(DecisionAction::Redact, LearnCategory::Symbol, "tool_use"),
+        decision(
+            DecisionAction::Redact,
+            LearnCategory::Symbol,
+            "tundrahorn_fan_init",
+        ),
+        decision(DecisionAction::Redact, LearnCategory::Host, "read.bash"),
+        decision(
+            DecisionAction::Redact,
+            LearnCategory::Host,
+            "db.tundrahorn.example",
+        ),
+    ];
+    let file = file_from_decisions(&decisions).unwrap();
+    let counts = LearnedCounts::from_file(&file);
+    assert_eq!(
+        counts.symbols, 1,
+        "only the distinctive identifier is a rule"
+    );
+    assert_eq!(counts.hosts, 1);
+    assert_eq!(counts.common_words, 0, "generic rows are not written");
+    let mut cfg = Config::default();
+    cfg.apply_learned_file(&file).unwrap();
+    let mut engine = Engine::new(Vault::ephemeral(), &cfg.redact).unwrap();
+    let kept = masked(&mut engine, "Read the Bash tool at read.bash");
+    assert_eq!(kept, "Read the Bash tool at read.bash");
+    let hit = masked(
+        &mut engine,
+        "call tundrahorn_fan_init on db.tundrahorn.example",
+    );
+    assert!(!hit.contains("tundrahorn_fan_init"), "{hit}");
+    assert!(!hit.contains("db.tundrahorn.example"), "{hit}");
+
+    let stale = r#"
+[[symbols]]
+name = "learned-symbol-0000000000000001"
+regex = "\\bRead\\b"
+
+[[symbols]]
+name = "learned-symbol-0000000000000002"
+regex = "\\btundrahorn_fan_init\\b"
+
+[[secrets]]
+name = "learned-host-0000000000000003"
+regex = "read\\.bash"
+"#;
+    let mut cfg = Config::default();
+    cfg.apply_learned_toml(stale).unwrap();
+    assert_eq!(cfg.learned_counts.common_words, 2);
+    assert_eq!(cfg.learned_counts.symbols, 1);
+    assert_eq!(cfg.learned_counts.hosts, 0);
+    let mut engine = Engine::new(Vault::ephemeral(), &cfg.redact).unwrap();
+    let prose = masked(&mut engine, "Read stays and tundrahorn_fan_init does not");
+    assert!(prose.contains("Read"), "{prose}");
+    assert!(!prose.contains("tundrahorn_fan_init"), "{prose}");
+}
+
+#[test]
 fn three_thousand_literal_rules_load_and_match() {
     let mut decisions = Vec::with_capacity(3_000);
     for index in 0..3_000 {

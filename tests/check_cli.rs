@@ -217,6 +217,7 @@ fn assert_shape(value: &Value) {
     assert!(value["learned"].get("hosts").is_some());
     assert!(value["learned"].get("symbols").is_some());
     assert!(value["learned"].get("skips").is_some());
+    assert!(value["learned"].get("common_words").is_some());
     assert!(value["vault"].get("exists").is_some());
     assert!(value["vault"].get("writable").is_some());
     assert!(value["proxy"].get("timeout_secs").is_some());
@@ -1024,6 +1025,56 @@ fn proxy_startup_prints_a_short_summary_without_terms() {
     assert!(text.contains("loaded=yes"), "{text}");
     assert!(text.contains(".symveil.toml"), "{text}");
     assert_hidden(&text);
+}
+
+#[test]
+fn check_counts_common_words_without_printing_them() {
+    let tmp = Temp::new("common-words");
+    let repo = tmp.repo();
+    let port = free_port();
+    let learned = repo.join("learned.toml");
+    fs::write(
+        &learned,
+        r#"
+version = 1
+
+[names]
+terms = ["Bash"]
+
+[[symbols]]
+name = "learned-symbol-0000000000000001"
+regex = "\\bRead\\b"
+
+[[symbols]]
+name = "learned-symbol-0000000000000002"
+regex = "\\bzephyrmarkerqq\\b"
+
+[[secrets]]
+name = "learned-host-0000000000000003"
+regex = "read\\.bash"
+
+[[secrets]]
+name = "learned-host-0000000000000004"
+regex = "db\\.zephyrmarkerqq\\.example"
+"#,
+    )
+    .unwrap();
+    set_mode(&learned, 0o600);
+    write_config(&repo, &with_learned(&clean_body(port), &learned));
+    let out = run(
+        &tmp.home(),
+        &["check", "--json", "--repo", repo.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}\n{}", out.stderr, out.stdout);
+    assert!(!out.stdout.contains("Read"), "{}", out.stdout);
+    assert!(!out.stdout.contains("Bash"), "{}", out.stdout);
+    assert!(!out.stdout.contains("zephyrmarkerqq"), "{}", out.stdout);
+    assert!(!out.stdout.contains("read.bash"), "{}", out.stdout);
+    let value: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(value["learned"]["common_words"], 2);
+    assert_eq!(value["learned"]["symbols"], 1);
+    assert_eq!(value["learned"]["hosts"], 1);
+    assert_eq!(value["learned"]["terms"], 1);
 }
 
 #[test]

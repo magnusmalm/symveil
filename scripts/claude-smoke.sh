@@ -253,7 +253,27 @@ aws_canary=AKIAIOSFODNN7EXAMPLE
 github_canary=ghp_cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1
 printf '%s\n' "CANARY_TOKEN=${aws_canary}" "CANARY_GITHUB=${github_canary}" > "$work/canary.env"
 chmod 600 "$work/canary.env"
-printf '%s\n' '[proxy]' 'listen = "127.0.0.1"' > "$work/symveil.toml"
+# A name term equal to a built-in tool, plus a symbol the loader must drop.
+# The request's tool name has to survive. Descriptions may still be redacted.
+# This file is the only learned state the smoke loads.
+cat > "$work/learned.toml" <<'EOF'
+version = 1
+
+[names]
+terms = ["Bash"]
+
+[[symbols]]
+name = "learned-symbol-0000000000000001"
+regex = "\\bRead\\b"
+EOF
+chmod 600 "$work/learned.toml"
+cat > "$work/symveil.toml" <<'EOF'
+[proxy]
+listen = "127.0.0.1"
+
+[redact]
+learned = "learned.toml"
+EOF
 
 "$capture_bin" forward \
   --listen 127.0.0.1:0 \
@@ -361,6 +381,13 @@ model_ok=$(count_matches \
   "$work/proxy.out" "$work/proxy.err")
 if [ "${model_ok:-0}" -lt 1 ]; then
   die "expected a model call through the proxy, saw ${proxy_hits} requests and ${model_ok:-0} successful model calls"
+fi
+
+if grep -E -q '"name"[[:space:]]*:[[:space:]]*"@@sv:' "$work/bodies" \
+  || grep -E -q '"tool_use_id"[[:space:]]*:[[:space:]]*"@@sv:' "$work/bodies" \
+  || grep -E -q '"call_id"[[:space:]]*:[[:space:]]*"@@sv:' "$work/bodies" \
+  || grep -E -q '"tool_call_id"[[:space:]]*:[[:space:]]*"@@sv:' "$work/bodies"; then
+  die "a tool name or tool id was rewritten into a placeholder"
 fi
 
 echo "claude-smoke: scan" >&2

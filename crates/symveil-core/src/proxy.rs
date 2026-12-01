@@ -202,6 +202,15 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
         );
     }
     let redaction_count = redact::redact_count(&hits);
+    let tokens = estimate_tokens(&decoded);
+    if redaction_is_excessive(redaction_count, tokens) {
+        tracing::warn!(
+            path = %path,
+            redactions = redaction_count,
+            tokens,
+            "many redactions in one request; learned symbols or hosts may be ordinary words. symveil check prints common_words and does not print the words"
+        );
+    }
     // api.x.ai rejects include values the subscription host accepts. The
     // rewrite is structural and runs only for that host, after redaction.
     let redacted = forward_body(&base, &path, redacted);
@@ -312,6 +321,29 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     builder
         .body(Body::from(restored))
         .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "build response"))
+}
+
+/// Whitespace-separated alphanumeric runs. Used only as the denominator for
+/// the high-redaction warning. The body is not logged.
+fn estimate_tokens(body: &[u8]) -> usize {
+    let mut tokens = 0;
+    let mut in_token = false;
+    for &byte in body {
+        let word = byte.is_ascii_alphanumeric();
+        if word && !in_token {
+            tokens += 1;
+            in_token = true;
+        } else if !word {
+            in_token = false;
+        }
+    }
+    tokens
+}
+
+/// More than 500 redactions, or more than 5% of the token estimate once the
+/// body is large enough that one secret is not the whole request.
+fn redaction_is_excessive(redactions: usize, tokens: usize) -> bool {
+    redactions > 500 || (tokens >= 40 && redactions.saturating_mul(20) > tokens)
 }
 
 fn stream_body(
@@ -593,6 +625,15 @@ mod tests {
     use crate::category::Category;
     use crate::vault::Vault;
     use futures::StreamExt;
+
+    #[test]
+    fn a_small_secret_does_not_trip_the_redaction_warning() {
+        assert!(!redaction_is_excessive(1, 10));
+        assert!(!redaction_is_excessive(2, 40));
+        assert!(redaction_is_excessive(501, 10_000));
+        assert!(redaction_is_excessive(3, 40));
+        assert_eq!(estimate_tokens(b"{\"model\":\"claude\"}"), 2);
+    }
 
     #[test]
     fn classifies_agent_paths() {

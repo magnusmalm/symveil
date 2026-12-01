@@ -14,6 +14,8 @@ use symveil_detect::learned::{
 };
 use symveil_detect::literals::{escape_literal, literal_is_match, literal_pattern};
 
+use symveil_detect::vocabulary::{is_dropped_host, is_dropped_symbol};
+
 use crate::model::{Decision, DecisionAction, LearnCategory};
 use crate::stoplist::{is_calendar, is_common, is_stopped};
 
@@ -109,12 +111,19 @@ pub fn file_from_decisions(decisions: &[Decision]) -> Result<LearnedFile> {
                     check_person(&decision.text)?;
                     push_unique(&mut names.people, &mut seen_people, &decision.text);
                 }
-                LearnCategory::Symbol => symbols.push(rule(decision)?),
-                LearnCategory::Secret
-                | LearnCategory::Email
-                | LearnCategory::Ip
-                | LearnCategory::Host
-                | LearnCategory::Domain => secrets.push(rule(decision)?),
+                LearnCategory::Symbol => {
+                    if !is_dropped_symbol(&decision.text) {
+                        symbols.push(rule(decision)?);
+                    }
+                }
+                LearnCategory::Host | LearnCategory::Domain => {
+                    if !is_dropped_host(&decision.text) {
+                        secrets.push(rule(decision)?);
+                    }
+                }
+                LearnCategory::Secret | LearnCategory::Email | LearnCategory::Ip => {
+                    secrets.push(rule(decision)?);
+                }
             },
         }
     }

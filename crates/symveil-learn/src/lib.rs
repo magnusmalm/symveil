@@ -66,6 +66,9 @@ pub struct Options {
     pub progress_tty: bool,
     /// A file at least this slow is named on stderr and in the report.
     pub slow_threshold: Duration,
+    /// Print counts only. Does not prompt, and does not write `learned.toml`
+    /// or a report file. Candidate text is not printed.
+    pub stats: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +155,10 @@ pub fn execute_io(
     ticker.finish();
     let slow = ticker.slow_files();
     let mut candidates = extract::candidates_from(&walked.files, parts);
+    if opts.stats {
+        report::write_stats(&walked, &candidates, stdout)?;
+        return Ok(());
+    }
     if opts.report {
         let mut body = Vec::new();
         report::write_report(&walked, &candidates, opts.reveal, &slow, &mut body)?;
@@ -284,9 +291,41 @@ mod report {
 
     use anyhow::Result;
 
+    use symveil_detect::vocabulary::{is_dropped_host, is_dropped_symbol};
+
     use crate::model::{Candidate, LearnCategory};
     use crate::preview::preview;
     use crate::walk::Walked;
+
+    pub fn common_word_count(candidates: &[Candidate]) -> usize {
+        candidates
+            .iter()
+            .filter(|candidate| match candidate.category {
+                LearnCategory::Symbol => is_dropped_symbol(&candidate.text),
+                LearnCategory::Host | LearnCategory::Domain => is_dropped_host(&candidate.text),
+                _ => false,
+            })
+            .count()
+    }
+
+    pub fn write_stats(
+        walked: &Walked,
+        candidates: &[Candidate],
+        stdout: &mut dyn Write,
+    ) -> Result<()> {
+        let mut counts: BTreeMap<LearnCategory, usize> = BTreeMap::new();
+        for candidate in candidates {
+            *counts.entry(candidate.category).or_default() += 1;
+        }
+        writeln!(stdout, "symveil learn stats")?;
+        writeln!(stdout, "files {}", walked.files.len())?;
+        writeln!(stdout, "candidates {}", candidates.len())?;
+        for (category, count) in &counts {
+            writeln!(stdout, "{} {count}", category.as_str())?;
+        }
+        writeln!(stdout, "common_words {}", common_word_count(candidates))?;
+        Ok(())
+    }
 
     pub fn write_summary(
         walked: &Walked,
@@ -422,6 +461,7 @@ mod scan_tests {
             progress,
             progress_tty: false,
             slow_threshold: slow,
+            stats: false,
         }
     }
 
@@ -473,6 +513,35 @@ mod scan_tests {
         if let Some(path) = &opts.report_file {
             let _ = std::fs::remove_file(path);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stats_counts_common_words_and_does_not_print_them() {
+        let root = temp_dir("stats");
+        std::fs::write(
+            root.join("markers.txt"),
+            "tool_use\ntundrahorn_fan_init\nread.bash\n",
+        )
+        .unwrap();
+        let mut opts = options(root.clone(), ProgressMode::Off, Duration::from_secs(2));
+        opts.stats = true;
+        opts.report = false;
+        let mut stdout = Vec::new();
+        let mut stdin = Cursor::new(Vec::<u8>::new());
+        execute_io(&opts, &mut stdin, &mut stdout, Box::new(std::io::sink())).unwrap();
+        let report = String::from_utf8(stdout).unwrap();
+        assert!(report.contains("symveil learn stats"), "{report}");
+        assert!(report.contains("common_words "), "{report}");
+        let common = report
+            .lines()
+            .find_map(|line| line.strip_prefix("common_words "))
+            .unwrap_or("0");
+        assert!(common.parse::<usize>().unwrap() >= 1, "{report}");
+        assert!(!report.contains("tool_use"), "{report}");
+        assert!(!report.contains("tundrahorn_fan_init"), "{report}");
+        assert!(!report.contains("read.bash"), "{report}");
+        assert!(opts.report_file.as_ref().is_none_or(|path| !path.exists()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
