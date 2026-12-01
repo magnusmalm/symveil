@@ -12,15 +12,15 @@ use symveil_core::vault::Vault;
 const EXPECTED: &[(&str, &str)] = &[
     (
         "plain",
-        "da674b34192946cebb9a5c7086fc0eeca1f8eeb25bb0efd0b6f352c3698ba092",
+        "e693ab22457d24b0fdb40888ae1e366ab1d63fddd64aef65d7b31cd666b97122",
     ),
     (
         "openai-chat",
-        "220ad7ce73224216e8060108242f3c0eea1220062d790248d3ad6066cf65a54e",
+        "444e829a88fc8b1d126a901f636944444f282b5923707eb611a866b81d8bcb4a",
     ),
     (
         "anthropic-messages",
-        "ed2b1e284747737425b8fc02ff2b9c48f2f7b70381750f1a5fa9434ed244b4b9",
+        "9e6630823b5654646523650d84d12a640f534a7e281e5196b4ddd2c4a81f3857",
     ),
 ];
 
@@ -95,7 +95,27 @@ fn written_config_redacts_the_same_bytes() {
     for payload in &corpus.payloads {
         let (left, _) = in_memory.redact_bytes(&payload.bytes).expect("memory");
         let (right, _) = from_file.redact_bytes(&payload.bytes).expect("file");
-        assert_eq!(left, right, "{}", payload.name);
+        // Two vaults mint different placeholders for the same term. Both
+        // still hide the planted values and restore to the original bytes.
+        assert_ne!(left, right, "{}", payload.name);
+        assert_eq!(
+            restore(&in_memory, &left),
+            payload.bytes,
+            "{}",
+            payload.name
+        );
+        assert_eq!(
+            restore(&from_file, &right),
+            payload.bytes,
+            "{}",
+            payload.name
+        );
+        let left_text = String::from_utf8_lossy(&left);
+        let right_text = String::from_utf8_lossy(&right);
+        for planted in planted_secrets() {
+            assert!(!left_text.contains(&planted), "{}", payload.name);
+            assert!(!right_text.contains(&planted), "{}", payload.name);
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

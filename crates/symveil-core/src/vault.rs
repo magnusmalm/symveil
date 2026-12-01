@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use aes_gcm::aead::OsRng;
 use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -19,7 +22,10 @@ use crate::perms;
 use crate::seal;
 
 pub const VAULT_VERSION: u32 = 1;
-pub const TOKEN_LEN: usize = 15;
+/// Keyed placeholder: `@@sv:` + 16 hex digits (8 bytes of HMAC-SHA256) + `@@`.
+pub const TOKEN_LEN: usize = 23;
+/// Unkeyed placeholder written by older builds: `@@sv:` + 8 hex digits + `@@`.
+pub const LEGACY_TOKEN_LEN: usize = 15;
 
 const REFUSED: &str =
     "SymVeil left the vault unchanged and will not replace it with an empty vault.";
@@ -31,11 +37,18 @@ pub struct Entry {
     pub category: Category,
     #[serde(default)]
     pub rule: Option<String>,
+    /// Older placeholders that still restore to this entry. Not minted again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct VaultFile {
     version: u32,
+    /// HMAC key for new placeholders. Inside the encrypted payload, so it is
+    /// wrapped by the same keychain key as the entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mac: Option<String>,
     entries: Vec<Entry>,
 }
 
@@ -49,6 +62,10 @@ pub struct Vault {
     backend: Backend,
     entries: BTreeMap<String, Entry>,
     reverse: HashMap<String, String>,
+    /// Per-vault HMAC key. Random, and stored only inside the encrypted payload.
+    mac: Option<Zeroizing<[u8; 32]>>,
+    /// Placeholders rewritten when this vault was opened without a mac key.
+    migrated: usize,
     dirty: bool,
 }
 
@@ -60,6 +77,14 @@ pub fn vault_key_path(vault: &Path) -> PathBuf {
 }
 
 impl Vault {
+    /// Fixed mac key so the bench corpus hash does not change between runs.
+    /// Production vaults use [`Vault::ephemeral`], which draws a random key.
+    pub(crate) fn ephemeral_for_bench() -> Self {
+        let mut vault = Self::ephemeral();
+        vault.mac = Some(Zeroizing::new([0x5a; 32]));
+        vault
+    }
+
     pub fn ephemeral() -> Self {
         Self {
             path: None,
@@ -69,6 +94,8 @@ impl Vault {
             backend: default_backend(),
             entries: BTreeMap::new(),
             reverse: HashMap::new(),
+            mac: Some(Zeroizing::new(random_mac())),
+            migrated: 0,
             dirty: false,
         }
     }
@@ -86,6 +113,8 @@ impl Vault {
             backend,
             entries: BTreeMap::new(),
             reverse: HashMap::new(),
+            mac: Some(Zeroizing::new(random_mac())),
+            migrated: 0,
             dirty: false,
         }
     }
@@ -173,6 +202,7 @@ impl Vault {
             placeholder: placeholder.clone(),
             category,
             rule,
+            legacy: Vec::new(),
         };
         self.reverse
             .insert(placeholder.clone(), original.to_string());
@@ -217,6 +247,12 @@ impl Vault {
         self.dirty
     }
 
+    /// How many placeholders were rewritten to keyed tokens on the open that
+    /// produced this vault. A second open of the same file reports zero.
+    pub fn migrated_on_load(&self) -> usize {
+        self.migrated
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -234,8 +270,12 @@ impl Vault {
     }
 
     fn fresh_placeholder(&self, original: &str) -> Result<String> {
+        let mac = self
+            .mac
+            .as_ref()
+            .ok_or_else(|| anyhow!("internal: vault mac key missing"))?;
         for salt in 0..32u32 {
-            let placeholder = placeholder_token(original, salt);
+            let placeholder = keyed_placeholder(&mac[..], original, salt);
             match self.reverse.get(&placeholder) {
                 Some(existing) if existing == original => return Ok(placeholder),
                 Some(_) => continue,
@@ -295,10 +335,10 @@ fn file_key_forced() -> bool {
 
 fn load_plaintext(path: &Path, bytes: &[u8], backend: Backend) -> Result<Vault> {
     refuse_linked_plaintext(path)?;
-    let entries = parse_entries(bytes).map_err(|err| {
+    let payload = parse_payload(bytes).map_err(|err| {
         refused_error(path, &format!("plaintext vault could not be read: {err:#}"))
     })?;
-    let mut vault = from_entries(path.to_path_buf(), entries, backend).map_err(|err| {
+    let mut vault = from_payload(path.to_path_buf(), payload, backend).map_err(|err| {
         refused_error(path, &format!("plaintext vault could not be read: {err:#}"))
     })?;
     vault.dirty = true;
@@ -335,13 +375,13 @@ fn load_sealed(
         }
         Err(err) => return Err(refused_error(path, &seal_reason(&err))),
     };
-    let entries = parse_entries(&plain).map_err(|err| {
+    let payload = parse_payload(&plain).map_err(|err| {
         refused_error(
             path,
             &format!("decrypted vault payload is not a version {VAULT_VERSION} vault: {err:#}"),
         )
     })?;
-    let mut vault = from_entries(path.to_path_buf(), entries, backend.clone()).map_err(|err| {
+    let mut vault = from_payload(path.to_path_buf(), payload, backend.clone()).map_err(|err| {
         refused_error(path, &format!("decrypted vault could not be read: {err:#}"))
     })?;
     let id = match &envelope.id {
@@ -359,6 +399,9 @@ fn load_sealed(
             account: keystore::key_account_for_id(&id),
         },
     });
+    if vault.dirty {
+        vault.save()?;
+    }
     Ok(vault)
 }
 
@@ -649,7 +692,12 @@ fn planned_location(path: &Path, backend: &Backend, id: &str) -> String {
     }
 }
 
-fn parse_entries(bytes: &[u8]) -> Result<Vec<Entry>> {
+struct ParsedPayload {
+    entries: Vec<Entry>,
+    mac: Option<Zeroizing<[u8; 32]>>,
+}
+
+fn parse_payload(bytes: &[u8]) -> Result<ParsedPayload> {
     let file: VaultFile = serde_json::from_slice(bytes)?;
     if file.version != VAULT_VERSION {
         bail!(
@@ -657,29 +705,140 @@ fn parse_entries(bytes: &[u8]) -> Result<Vec<Entry>> {
             file.version
         );
     }
-    Ok(file.entries)
+    let mac = match file.mac {
+        Some(text) => Some(decode_mac(&text)?),
+        None => None,
+    };
+    Ok(ParsedPayload {
+        entries: file.entries,
+        mac,
+    })
 }
 
-fn from_entries(path: PathBuf, entries: Vec<Entry>, backend: Backend) -> Result<Vault> {
-    let mut vault = Vault::create_with(path.clone(), backend);
-    for entry in entries {
-        if let Some(other) = vault.reverse.get(&entry.placeholder) {
-            if other != &entry.original {
-                bail!("vault {} has a placeholder collision", path.display());
-            }
-        }
-        vault
-            .reverse
-            .insert(entry.placeholder.clone(), entry.original.clone());
-        vault.entries.insert(entry.original.clone(), entry);
+fn decode_mac(text: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let raw = STANDARD
+        .decode(text.trim())
+        .map_err(|_| anyhow!("vault mac is not valid"))?;
+    if raw.len() != 32 {
+        bail!("vault mac has the wrong length");
     }
-    vault.dirty = false;
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&raw);
+    Ok(Zeroizing::new(key))
+}
+
+fn from_payload(path: PathBuf, payload: ParsedPayload, backend: Backend) -> Result<Vault> {
+    let mut vault = Vault::create_with(path.clone(), backend);
+    vault.mac = payload.mac;
+    for entry in payload.entries {
+        index_entry(&mut vault, entry)?;
+    }
+    let migrated = migrate_unkeyed(&mut vault)?;
+    vault.migrated = migrated;
+    vault.dirty = migrated > 0 || vault.mac.is_none();
+    if vault.mac.is_none() {
+        vault.mac = Some(Zeroizing::new(random_mac()));
+    }
     Ok(vault)
 }
 
+fn index_entry(vault: &mut Vault, entry: Entry) -> Result<()> {
+    remember(vault, &entry.placeholder, &entry.original)?;
+    for old in &entry.legacy {
+        remember(vault, old, &entry.original)?;
+    }
+    vault.entries.insert(entry.original.clone(), entry);
+    Ok(())
+}
+
+fn remember(vault: &mut Vault, placeholder: &str, original: &str) -> Result<()> {
+    if let Some(other) = vault.reverse.get(placeholder) {
+        if other != original {
+            bail!(
+                "vault {} has a placeholder collision",
+                vault
+                    .path
+                    .as_deref()
+                    .unwrap_or(Path::new("vault"))
+                    .display()
+            );
+        }
+        return Ok(());
+    }
+    vault
+        .reverse
+        .insert(placeholder.to_string(), original.to_string());
+    Ok(())
+}
+
+/// Rewrite placeholders that were minted with the public unkeyed hash.
+///
+/// The new token is HMAC-SHA256 under a random per-vault key. The previous
+/// token stays in `legacy` so a client that already has it can still restore.
+/// A vault that already has a mac key is left alone.
+fn migrate_unkeyed(vault: &mut Vault) -> Result<usize> {
+    if vault.mac.is_some() || vault.entries.is_empty() {
+        return Ok(0);
+    }
+    let mac = Zeroizing::new(random_mac());
+    let originals: Vec<String> = vault.entries.keys().cloned().collect();
+    let mut reverse = HashMap::new();
+    let mut entries = BTreeMap::new();
+    let mut count = 0usize;
+    for original in originals {
+        let mut entry = vault.entries.remove(&original).expect("entry");
+        let old = entry.placeholder.clone();
+        let placeholder = mint_unique(&mac[..], &original, &reverse)?;
+        if placeholder != old && !entry.legacy.iter().any(|item| item == &old) {
+            entry.legacy.push(old.clone());
+            count += 1;
+        }
+        entry.placeholder = placeholder;
+        if let Some(other) = reverse.get(&entry.placeholder) {
+            if other != &entry.original {
+                bail!("vault placeholder collision during migration");
+            }
+        }
+        reverse.insert(entry.placeholder.clone(), entry.original.clone());
+        for old in &entry.legacy {
+            if let Some(other) = reverse.get(old) {
+                if other != &entry.original {
+                    continue;
+                }
+            }
+            reverse.insert(old.clone(), entry.original.clone());
+        }
+        entries.insert(entry.original.clone(), entry);
+    }
+    vault.entries = entries;
+    vault.reverse = reverse;
+    vault.mac = Some(mac);
+    if count > 0 {
+        eprintln!("symveil: migrated {count} vault placeholders to keyed tokens");
+    }
+    Ok(count)
+}
+
+fn mint_unique(mac: &[u8], original: &str, reverse: &HashMap<String, String>) -> Result<String> {
+    for salt in 0..32u32 {
+        let placeholder = keyed_placeholder(mac, original, salt);
+        match reverse.get(&placeholder) {
+            Some(existing) if existing == original => return Ok(placeholder),
+            Some(_) => continue,
+            None => return Ok(placeholder),
+        }
+    }
+    bail!(
+        "could not mint a unique placeholder for a value of length {}",
+        original.len()
+    )
+}
+
 fn serialize_payload(vault: &Vault) -> Result<Vec<u8>> {
+    let mac = vault.mac.as_ref().map(|key| STANDARD.encode(key.as_ref()));
     let file = VaultFile {
         version: VAULT_VERSION,
+        mac,
         entries: vault.entries.values().cloned().collect(),
     };
     Ok(serde_json::to_vec(&file)?)
@@ -754,6 +913,53 @@ fn seal_reason(err: &seal::SealError) -> String {
     }
 }
 
+fn random_mac() -> [u8; 32] {
+    use aes_gcm::aead::rand_core::RngCore;
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    raw
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    let mut outer = Sha256::new();
+    for byte in key_block {
+        inner.update([byte ^ 0x36]);
+        outer.update([byte ^ 0x5c]);
+    }
+    inner.update(message);
+    let inner_hash = inner.finalize();
+    outer.update(inner_hash);
+    let digest = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn keyed_placeholder(mac: &[u8], original: &str, salt: u32) -> String {
+    let mut message = Vec::with_capacity(16 + original.len());
+    message.extend_from_slice(b"symveil-ph-v2\0");
+    message.extend_from_slice(&salt.to_le_bytes());
+    message.extend_from_slice(original.as_bytes());
+    let digest = hmac_sha256(mac, &message);
+    let mut token = String::from("@@sv:");
+    for byte in &digest[..8] {
+        token.push_str(&format!("{byte:02x}"));
+    }
+    token.push_str("@@");
+    token
+}
+
+/// Legacy unkeyed token. New placeholders use [`keyed_placeholder`]. This
+/// stays so a planted pre-migration vault can be recognized in tests.
 pub fn placeholder_token(original: &str, salt: u32) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"symveil-v1\0");
@@ -831,6 +1037,38 @@ mod tests {
             .assign("AURORA_RCC_CTRL_REG", Category::Register, None)
             .unwrap();
         assert_ne!(first, other);
+    }
+
+    #[test]
+    fn keyed_placeholders_differ_across_vaults_and_survive_reload() {
+        let term = "zephyrmarkerqq";
+        let mut left = Vault::ephemeral();
+        let mut right = Vault::ephemeral();
+        let a = left
+            .assign(term, Category::Identifier, Some("keyword".into()))
+            .unwrap();
+        let b = right
+            .assign(term, Category::Identifier, Some("keyword".into()))
+            .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), TOKEN_LEN);
+        assert_eq!(b.len(), TOKEN_LEN);
+        assert_ne!(a, placeholder_token(term, 0));
+
+        let dir = temp_dir("vault-mac");
+        let path = dir.join("vault.json");
+        let mut stored = Vault::create(path.clone());
+        let token = stored
+            .assign(term, Category::Secret, Some("keyword".into()))
+            .unwrap();
+        stored.save().unwrap();
+        let loaded = Vault::load(&path).unwrap();
+        assert_eq!(loaded.placeholder(term), Some(token.as_str()));
+        assert_eq!(loaded.migrated_on_load(), 0);
+        let again = Vault::load(&path).unwrap();
+        assert_eq!(again.placeholder(term), Some(token.as_str()));
+        assert_eq!(again.migrated_on_load(), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -948,16 +1186,29 @@ mod tests {
         fs::write(&path, &plain_bytes).unwrap();
         assert!(contains(&fs::read(&path).unwrap(), secret.as_bytes()));
         let loaded = Vault::load(&path).unwrap();
-        assert_eq!(loaded.placeholder(secret), Some(placeholder));
+        let keyed = loaded.placeholder(secret).unwrap().to_string();
+        assert_ne!(keyed, placeholder);
+        assert_eq!(keyed.len(), TOKEN_LEN);
+        assert_eq!(
+            loaded.restore_map().get(placeholder).map(String::as_str),
+            Some(secret)
+        );
+        assert_eq!(loaded.migrated_on_load(), 1);
         assert_eq!(loaded.category_of(secret), Some(Category::Secret));
         assert_eq!(loaded.rule_of(secret), Some("aws-access-key-id"));
         assert!(!loaded.is_dirty());
         let sealed = fs::read(&path).unwrap();
         assert!(!contains(&sealed, secret.as_bytes()));
+        assert!(!contains(&sealed, placeholder.as_bytes()));
         let value: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
         assert_eq!(value["version"].as_u64(), Some(2));
         let again = Vault::load(&path).unwrap();
-        assert_eq!(again.placeholder(secret), Some(placeholder));
+        assert_eq!(again.placeholder(secret), Some(keyed.as_str()));
+        assert_eq!(again.migrated_on_load(), 0);
+        assert_eq!(
+            again.restore_map().get(placeholder).map(String::as_str),
+            Some(secret)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

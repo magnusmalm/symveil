@@ -110,7 +110,7 @@ impl Corpus {
     }
 
     pub fn engine(&self) -> Engine {
-        Engine::new(Vault::ephemeral(), &self.redact).expect("bench corpus is valid")
+        Engine::new(Vault::ephemeral_for_bench(), &self.redact).expect("bench corpus is valid")
     }
 
     pub fn payload(&self, name: &str) -> &Payload {
@@ -188,7 +188,10 @@ pub fn redact_section(profile: &Profile) -> RedactSection {
             }],
             people,
         },
-        learned: None,
+        learned: crate::config::LearnedSource::Auto,
+        keywords: None,
+        keywords_ignore_case: false,
+        keyword_terms: Vec::new(),
     }
 }
 

@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 use crate::audit::AuditLog;
 use crate::config::Action;
 use crate::redact::{self, Engine};
-use crate::stream::{ByteRestorer, SseRestorer};
+use crate::stream::SseRestorer;
 
 /// Cap for the on-wire request body and for a decoded request body.
 /// A compressed body can be small on the wire and still be refused when the
@@ -44,6 +44,9 @@ pub struct AppState {
     pub openai_base: String,
     pub anthropic_base: String,
     pub audit: Arc<Mutex<AuditLog>>,
+    /// Learned rules were not loaded. The high-redaction warning then uses
+    /// the relative threshold and counts keyword, vault, and detector hits.
+    pub learned_off: bool,
 }
 
 impl AppState {
@@ -60,6 +63,7 @@ impl AppState {
             openai_base,
             anthropic_base,
             audit: Arc::new(Mutex::new(audit)),
+            learned_off: false,
         })
     }
 }
@@ -156,18 +160,26 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     let decoded = prepared.body;
     let wants_stream = request_wants_stream(&decoded);
 
-    let (redacted, hits, map, binaries) = {
+    let (redacted, hits, map, binaries, vault_entries) = {
         let mut engine = state.engine.lock().unwrap_or_else(|err| err.into_inner());
         let redacted = match engine.redact_bytes(&decoded) {
             Ok(pair) => pair,
-            Err(err) => return error_response(StatusCode::BAD_REQUEST, &format!("redact: {err}")),
+            Err(err) => {
+                let message = err.to_string();
+                if let Some(rest) = message.strip_prefix("refused: ") {
+                    tracing::warn!(path = %path, "{rest}");
+                    return block_response(classify(&path), rest);
+                }
+                return error_response(StatusCode::BAD_REQUEST, &format!("redact: {message}"));
+            }
         };
         if let Err(err) = engine.save_if_dirty() {
             tracing::warn!("vault save failed: {err}");
         }
         let map = engine.restore_map();
         let binaries = engine.take_binary_notes();
-        (redacted.0, redacted.1, map, binaries)
+        let vault_entries = engine.vault_entries();
+        (redacted.0, redacted.1, map, binaries, vault_entries)
     };
 
     if let Ok(mut audit) = state.audit.lock() {
@@ -202,6 +214,19 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
         );
     }
     let redaction_count = redact::redact_count(&hits);
+    let tokens = estimate_tokens(&decoded);
+    if redaction_is_excessive(redaction_count, tokens, state.learned_off) {
+        tracing::warn!(
+            path = %path,
+            redactions = redaction_count,
+            tokens,
+            "{}",
+            redaction_notice(state.learned_off, vault_entries, &hits)
+        );
+    }
+    // api.x.ai rejects include values the subscription host accepts. The
+    // rewrite is structural and runs only for that host, after redaction.
+    let redacted = forward_body(&base, &path, redacted);
 
     let url = join_url(&base, &path_and_query);
     let upstream_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
@@ -295,10 +320,9 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
             );
         }
     };
-    let mut restorer = ByteRestorer::new(map, json_escape);
-    let mut restored = restorer.push(&bytes);
-    restored.push_str(&restorer.finish());
-    let count = restorer.restored();
+    let (restored, count, unknown) =
+        crate::stream::restore_response_body(&bytes, &map, json_escape);
+    log_unknown_placeholders(&path, unknown);
     if count > 0 {
         if let Ok(mut audit) = state.audit.lock() {
             if let Err(err) = audit.record_response(&path, count) {
@@ -309,6 +333,65 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     builder
         .body(Body::from(restored))
         .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "build response"))
+}
+
+/// Whitespace-separated alphanumeric runs. Used only as the denominator for
+/// the high-redaction warning. The body is not logged.
+fn estimate_tokens(body: &[u8]) -> usize {
+    let mut tokens = 0;
+    let mut in_token = false;
+    for &byte in body {
+        let word = byte.is_ascii_alphanumeric();
+        if word && !in_token {
+            tokens += 1;
+            in_token = true;
+        } else if !word {
+            in_token = false;
+        }
+    }
+    tokens
+}
+
+/// More than 500 redactions, or more than 5% of the token estimate once the
+/// body is large enough that one secret is not the whole request.
+///
+/// With learned rules off, only the 5% test applies. A keyword list on a
+/// long request can pass 500 replacements and still be a small share of the
+/// tokens.
+fn redaction_is_excessive(redactions: usize, tokens: usize, learned_off: bool) -> bool {
+    let relative = tokens >= 40 && redactions.saturating_mul(20) > tokens;
+    if learned_off {
+        relative
+    } else {
+        redactions > 500 || relative
+    }
+}
+
+/// Count-only text for the high-redaction warning. Matched text is not included.
+fn redaction_notice(
+    learned_off: bool,
+    vault_entries: usize,
+    hits: &[crate::redact::Hit],
+) -> String {
+    if !learned_off {
+        return "many redactions in one request; learned symbols or hosts may be ordinary words. symveil check prints common_words and does not print the words"
+            .to_string();
+    }
+    let mut keywords = 0usize;
+    let mut detectors = 0usize;
+    for hit in hits {
+        if hit.action != Action::Redact {
+            continue;
+        }
+        if hit.rule.as_deref() == Some("keyword") {
+            keywords += 1;
+        } else {
+            detectors += 1;
+        }
+    }
+    format!(
+        "many redactions in one request; learned off. keywords={keywords} vault={vault_entries} detectors={detectors}. symveil check prints counts and does not print the terms"
+    )
 }
 
 fn stream_body(
@@ -334,6 +417,7 @@ fn stream_body(
                     if !tail.is_empty() {
                         yield Ok(Bytes::from(tail));
                     }
+                    log_unknown_placeholders(&path, restorer.unknown());
                     log_restored(&audit, &path, restorer.restored());
                     yield Err(std::io::Error::other(err));
                     return;
@@ -344,9 +428,21 @@ fn stream_body(
         if !tail.is_empty() {
             yield Ok(Bytes::from(tail));
         }
+        log_unknown_placeholders(&path, restorer.unknown());
         log_restored(&audit, &path, restorer.restored());
     };
     Body::from_stream(body)
+}
+
+fn log_unknown_placeholders(path: &str, unknown: usize) {
+    if unknown == 0 {
+        return;
+    }
+    tracing::warn!(
+        path = %path,
+        unknown_placeholders = unknown,
+        "response placeholders were not restored"
+    );
 }
 
 fn log_restored(audit: &Mutex<AuditLog>, path: &str, restored: usize) {
@@ -402,6 +498,59 @@ fn join_url(base: &str, path_and_query: &str) -> String {
     format!("{}{path_and_query}", base.trim_end_matches('/'))
 }
 
+/// Grok Build's subscription backend (`cli-chat-proxy.grok.com`) accepts
+/// `include: ["reasoning.encrypted_content"]`. A live `POST /v1/responses` to
+/// `api.x.ai` returned 400 `Argument not supported: "reasoning.encrypted_content"
+/// in "include" field`. `output.encrypted_content` is the same error shape.
+/// Those two entries are removed only when the configured upstream host is
+/// `api.x.ai`. Other hosts, including the subscription proxy, keep `include`.
+/// Input items, including a reasoning item's `encrypted_content`, are not rewritten.
+fn forward_body(base: &str, path: &str, body: Vec<u8>) -> Vec<u8> {
+    if path == "/v1/responses" && responses_upstream_is_xai_api(base) {
+        normalize_xai_responses_body(body)
+    } else {
+        body
+    }
+}
+
+fn responses_upstream_is_xai_api(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    url.host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.x.ai"))
+}
+
+fn xai_drops_include(value: &str) -> bool {
+    value == "reasoning.encrypted_content" || value == "output.encrypted_content"
+}
+
+fn normalize_xai_responses_body(body: Vec<u8>) -> Vec<u8> {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let drop_include = {
+        let Some(items) = value
+            .get_mut("include")
+            .and_then(|item| item.as_array_mut())
+        else {
+            return body;
+        };
+        let before = items.len();
+        items.retain(|item| !item.as_str().is_some_and(xai_drops_include));
+        if items.len() == before {
+            return body;
+        }
+        items.is_empty()
+    };
+    if drop_include {
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("include");
+        }
+    }
+    serde_json::to_vec(&value).unwrap_or(body)
+}
+
 fn is_hop(name: &str) -> bool {
     HOP.iter().any(|hop| hop.eq_ignore_ascii_case(name))
 }
@@ -411,6 +560,10 @@ fn forward_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
     for (name, value) in headers.iter() {
         // Content-Encoding described the client body. The buffer we send is
         // the redacted plaintext, and reqwest sets Content-Length from it.
+        // Authorization, Cookie, x-api-key, x-grok-*, anthropic-beta, and
+        // anthropic-version are copied as opaque bytes. Their values are not
+        // logged, stored, or printed. A claude.ai login puts the OAuth bearer
+        // in Authorization and an OAuth capability in anthropic-beta.
         if is_hop(name.as_str()) || name.as_str().eq_ignore_ascii_case("content-encoding") {
             continue;
         }
@@ -535,6 +688,51 @@ mod tests {
     use futures::StreamExt;
 
     #[test]
+    fn a_small_secret_does_not_trip_the_redaction_warning() {
+        assert!(!redaction_is_excessive(1, 10, false));
+        assert!(!redaction_is_excessive(2, 40, false));
+        assert!(redaction_is_excessive(501, 10_000, false));
+        assert!(redaction_is_excessive(3, 40, false));
+        assert_eq!(estimate_tokens(b"{\"model\":\"claude\"}"), 2);
+    }
+
+    #[test]
+    fn learned_off_warns_on_the_share_of_tokens_and_counts_only() {
+        assert!(!redaction_is_excessive(666, 25_000, true));
+        assert!(!redaction_is_excessive(501, 30, true));
+        assert!(redaction_is_excessive(2_000, 25_000, true));
+        assert!(redaction_is_excessive(501, 10_000, false));
+        let term = "zephyrmarkerqq";
+        let hits = vec![
+            crate::redact::Hit {
+                original: term.to_string(),
+                placeholder: "@@sv:0123abcd@@".to_string(),
+                category: Category::Identifier,
+                rule: Some("keyword".to_string()),
+                action: crate::config::Action::Redact,
+            },
+            crate::redact::Hit {
+                original: "AKIAIOSFODNN7EXAMPLE".to_string(),
+                placeholder: "@@sv:89abcdef@@".to_string(),
+                category: Category::Secret,
+                rule: Some("aws-access-key-id".to_string()),
+                action: crate::config::Action::Redact,
+            },
+        ];
+        let notice = redaction_notice(true, 4, &hits);
+        assert!(notice.contains("learned off"), "{notice}");
+        assert!(notice.contains("keywords=1"), "{notice}");
+        assert!(notice.contains("vault=4"), "{notice}");
+        assert!(notice.contains("detectors=1"), "{notice}");
+        assert!(!notice.contains(term), "{notice}");
+        assert!(!notice.contains("AKIAIOSFODNN7EXAMPLE"), "{notice}");
+        assert!(!notice.contains("ordinary words"), "{notice}");
+        let learned = redaction_notice(false, 4, &hits);
+        assert!(learned.contains("ordinary words"), "{learned}");
+        assert!(!learned.contains(term), "{learned}");
+    }
+
+    #[test]
     fn classifies_agent_paths() {
         assert_eq!(classify("/health"), Route::Health);
         assert_eq!(classify("/v1/messages"), Route::Anthropic);
@@ -627,5 +825,53 @@ mod tests {
         );
         assert_eq!(anthropic["error"]["message"].as_str(), Some(message));
         assert!(!anthropic.to_string().contains("12 bytes secret"));
+    }
+
+    #[test]
+    fn xai_include_normalization_is_the_api_host_only() {
+        assert!(responses_upstream_is_xai_api("https://api.x.ai"));
+        assert!(responses_upstream_is_xai_api("https://API.X.AI/v1"));
+        assert!(responses_upstream_is_xai_api("http://api.x.ai:8787"));
+        assert!(!responses_upstream_is_xai_api(
+            "https://cli-chat-proxy.grok.com"
+        ));
+        assert!(!responses_upstream_is_xai_api(
+            "https://cli-chat-proxy.grok.com/v1"
+        ));
+        assert!(!responses_upstream_is_xai_api("http://127.0.0.1:8787"));
+        assert!(!responses_upstream_is_xai_api("https://api.openai.com"));
+        assert!(!responses_upstream_is_xai_api(
+            "https://not-api.x.ai.example"
+        ));
+        assert!(!responses_upstream_is_xai_api("not a url"));
+
+        let body = br#"{"model":"grok-4.7","store":false,"include":["reasoning.encrypted_content","message.output_text.logprobs","output.encrypted_content"],"stream_tool_calls":true,"input":[{"type":"reasoning","encrypted_content":"enc-synthetic","summary":[]},{"type":"message","role":"user","content":[{"type":"input_text","text":"plain"}]}]}"#;
+        let kept = forward_body(
+            "https://cli-chat-proxy.grok.com",
+            "/v1/responses",
+            body.to_vec(),
+        );
+        assert_eq!(kept, body);
+        let models = forward_body("https://api.x.ai", "/v1/models", body.to_vec());
+        assert_eq!(models, body);
+
+        let stripped = forward_body("https://api.x.ai/v1", "/v1/responses", body.to_vec());
+        let value: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
+        assert_eq!(
+            value["include"],
+            serde_json::json!(["message.output_text.logprobs"])
+        );
+        assert_eq!(value["stream_tool_calls"], true);
+        assert_eq!(value["input"][0]["encrypted_content"], "enc-synthetic");
+        assert_eq!(
+            value["input"][1]["content"][0]["text"], "plain",
+            "message text is not rewritten"
+        );
+
+        let only = br#"{"include":["reasoning.encrypted_content"],"input":[]}"#;
+        let dropped = forward_body("http://api.x.ai:9", "/v1/responses", only.to_vec());
+        let value: serde_json::Value = serde_json::from_slice(&dropped).unwrap();
+        assert!(value.get("include").is_none(), "{value}");
+        assert!(value.get("input").is_some());
     }
 }

@@ -30,7 +30,11 @@ struct Recorded {
     path: String,
     body: Vec<u8>,
     authorization: Option<String>,
+    cookie: Option<String>,
+    grok_session: Option<String>,
     api_key: Option<String>,
+    anthropic_beta: Option<String>,
+    anthropic_version: Option<String>,
     accept_encoding: Option<String>,
     content_encoding: Option<String>,
     content_length: Option<String>,
@@ -166,6 +170,36 @@ async fn messages_and_responses_go_to_the_right_upstream() {
         assert_eq!(anthropic_seen[0].path, "/v1/messages");
         assert_eq!(anthropic_seen[0].api_key.as_deref(), Some("sk-ant-test"));
         assert!(!String::from_utf8_lossy(&anthropic_seen[0].body).contains("AKIA"));
+    }
+
+    let counted = client
+        .post(format!("{proxy}/v1/messages/count_tokens?beta=true"))
+        .header("authorization", "Bearer synthetic-oauth")
+        .header("anthropic-beta", "oauth-synthetic")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-test","messages":[{"role":"user","content":"count"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(counted.status(), 200);
+    {
+        let anthropic_seen = anthropic_hits.lock().unwrap();
+        assert_eq!(anthropic_seen.len(), 2);
+        assert_eq!(anthropic_seen[1].path, "/v1/messages/count_tokens");
+        assert_eq!(
+            anthropic_seen[1].authorization.as_deref(),
+            Some("Bearer synthetic-oauth")
+        );
+        assert_eq!(
+            anthropic_seen[1].anthropic_beta.as_deref(),
+            Some("oauth-synthetic")
+        );
+        assert_eq!(
+            anthropic_seen[1].anthropic_version.as_deref(),
+            Some("2023-06-01")
+        );
+        assert!(anthropic_seen[1].api_key.is_none());
     }
 
     let responses = client
@@ -640,6 +674,19 @@ async fn split_aws_and_home_paths_do_not_reach_upstream() {
     let message = aws_home_message();
     let fields = aws_home_fields();
     let chunks = aws_home_chunks();
+    let mut anthropic_content = vec![
+        serde_json::json!({"type": "text", "text": message.clone()}),
+        serde_json::json!({"type": "tool_result", "tool_use_id": "toolu_aws", "content": fields.clone()}),
+        serde_json::json!({"type": "text", "text": "chunks follow"}),
+    ];
+    if let serde_json::Value::Array(extra) = chunks.clone() {
+        anthropic_content.extend(extra);
+    }
+    let mut chat_content = vec![serde_json::json!({"type": "text", "text": message})];
+    if let serde_json::Value::Array(extra) = chunks.clone() {
+        chat_content.extend(extra);
+    }
+    let responses_content = chat_content.clone();
     let redact = RedactSection {
         internal_domains: Vec::new(),
         username: Some("jdoe".to_string()),
@@ -667,16 +714,11 @@ async fn split_aws_and_home_paths_do_not_reach_upstream() {
             serde_json::json!({
                 "model": "claude-test",
                 "max_tokens": 16,
+                "thinking": {"type": "adaptive"},
                 "messages": [{
                     "role": "user",
-                    "content": [
-                        {"type": "text", "text": message},
-                        {"type": "tool_result", "tool_use_id": "toolu_aws", "content": fields},
-                        {"type": "text", "text": "chunks follow"},
-                    ]
-                }],
-                "chunks": chunks,
-                "fields": fields
+                    "content": anthropic_content
+                }]
             }),
         ),
         (
@@ -686,11 +728,9 @@ async fn split_aws_and_home_paths_do_not_reach_upstream() {
             serde_json::json!({
                 "model": "gpt-test",
                 "messages": [
-                    {"role": "user", "content": message},
+                    {"role": "user", "content": chat_content},
                     {"role": "tool", "tool_call_id": "call_aws", "content": fields.to_string()}
-                ],
-                "chunks": chunks,
-                "fields": fields
+                ]
             }),
         ),
         (
@@ -700,11 +740,9 @@ async fn split_aws_and_home_paths_do_not_reach_upstream() {
             serde_json::json!({
                 "model": "gpt-test",
                 "input": [
-                    {"role": "user", "content": message},
+                    {"role": "user", "content": responses_content},
                     {"type": "function_call_output", "call_id": "call_aws", "output": fields.to_string()}
-                ],
-                "chunks": chunks,
-                "fields": fields
+                ]
             }),
         ),
     ];
@@ -827,7 +865,11 @@ async fn mock_handler(State(state): State<MockState>, req: Request<Body>) -> Res
             path,
             body: Vec::new(),
             authorization: header_string(&headers, "authorization"),
+            cookie: header_string(&headers, "cookie"),
+            grok_session: header_string(&headers, "x-grok-session-id"),
             api_key: header_string(&headers, "x-api-key"),
+            anthropic_beta: header_string(&headers, "anthropic-beta"),
+            anthropic_version: header_string(&headers, "anthropic-version"),
             accept_encoding: header_string(&headers, "accept-encoding"),
             content_encoding: header_string(&headers, "content-encoding"),
             content_length: header_string(&headers, "content-length"),
@@ -1004,8 +1046,18 @@ async fn run_case(case: Case<'_>) {
     let redact = symveil::config::Config::parse(case.config)
         .unwrap_or_else(|err| panic!("{}: parse config: {err:#}", case.name))
         .redact;
+    let mut engine = build_engine(Vault::ephemeral(), &redact).unwrap();
     let placeholder = match case.kind {
-        Kind::Redact => Some(placeholder_for(&redact, case.text, case.marker)),
+        Kind::Redact => {
+            let (redacted, hits) = engine.redact_str(case.text).unwrap();
+            assert!(!redacted.contains(case.marker), "{}: {redacted}", case.name);
+            Some(
+                hits.into_iter()
+                    .find(|hit| hit.original.contains(case.marker))
+                    .unwrap_or_else(|| panic!("{}: no hit", case.name))
+                    .placeholder,
+            )
+        }
         Kind::Warn | Kind::Block => None,
     };
     let echo = placeholder
@@ -1024,7 +1076,7 @@ async fn run_case(case: Case<'_>) {
     let dir = temp_dir(&format!("actions-{}", case.name));
     let audit_path = dir.join("audit.jsonl");
     let state = AppState::new(
-        build_engine(Vault::ephemeral(), &redact).unwrap(),
+        engine,
         openai,
         anthropic,
         AuditLog::open(&audit_path).unwrap(),
@@ -1212,16 +1264,6 @@ async fn check_endpoint(
             );
         }
     }
-}
-
-fn placeholder_for(redact: &RedactSection, text: &str, marker: &str) -> String {
-    let mut engine = build_engine(Vault::ephemeral(), redact).unwrap();
-    let (redacted, hits) = engine.redact_str(text).unwrap();
-    assert!(!redacted.contains(marker), "{redacted}");
-    hits.into_iter()
-        .find(|hit| hit.original.contains(marker))
-        .unwrap()
-        .placeholder
 }
 
 fn install_logs() -> Arc<Mutex<Vec<String>>> {
@@ -1799,5 +1841,324 @@ async fn compressed_upstream_response_is_not_forwarded_unrestored() {
     assert!(audit.contains("compressed-response"), "{audit}");
     assert!(audit.contains("\"encoding\":\"gzip\""), "{audit}");
     assert!(!audit.contains(&aws), "{audit}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Recorded Grok Build Responses shape. The subscription host keeps
+/// `reasoning.encrypted_content` in `include`. `api.x.ai` drops that entry
+/// and `output.encrypted_content`. Auth header values are forwarded and are
+/// not written to the audit log.
+#[tokio::test]
+async fn grok_include_stays_on_the_subscription_host_and_drops_on_api_xai() {
+    let _logs = install_logs();
+    let session = "Bearer synthetic-session-7f3a";
+    let cookie = "synthetic-session=7f3a";
+    let grok_session = "synthetic-grok-session";
+    let body = r#"{"model":"grok-4.7","store":false,"stream":false,"stream_tool_calls":true,"include":["reasoning.encrypted_content","message.output_text.logprobs","output.encrypted_content"],"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"marker AKIAIOSFODNN7EXAMPLE"}]},{"type":"reasoning","id":"rs_synthetic","encrypted_content":"enc-synthetic","summary":[]}]}"#;
+    let (subscription_base, subscription_hits) = spawn_mock(b"{}".to_vec(), false).await;
+    let (api_base, api_hits) = spawn_mock(b"{}".to_vec(), false).await;
+    let subscription_port: u16 = subscription_base
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let api_port: u16 = api_base.rsplit(':').next().unwrap().parse().unwrap();
+    let http = reqwest::Client::builder()
+        .resolve(
+            "cli-chat-proxy.grok.com",
+            std::net::SocketAddr::from(([127, 0, 0, 1], subscription_port)),
+        )
+        .resolve(
+            "api.x.ai",
+            std::net::SocketAddr::from(([127, 0, 0, 1], api_port)),
+        )
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let redact = RedactSection {
+        internal_domains: Vec::new(),
+        ..RedactSection::default()
+    };
+    let dir = temp_dir("audit-grok-upstreams");
+    let audit_path = dir.join("audit.jsonl");
+    let mut subscription = AppState::new(
+        build_engine(Vault::ephemeral(), &redact).unwrap(),
+        format!("http://cli-chat-proxy.grok.com:{subscription_port}"),
+        "http://127.0.0.1:9".to_string(),
+        AuditLog::open(&audit_path).unwrap(),
+        30,
+    )
+    .unwrap();
+    subscription.http = http.clone();
+    let mut api = AppState::new(
+        build_engine(Vault::ephemeral(), &redact).unwrap(),
+        format!("http://api.x.ai:{api_port}"),
+        "http://127.0.0.1:9".to_string(),
+        AuditLog::open(&dir.join("api-audit.jsonl")).unwrap(),
+        30,
+    )
+    .unwrap();
+    api.http = http;
+    let subscription_proxy = spawn_proxy(subscription).await;
+    let api_proxy = spawn_proxy(api).await;
+    let client = reqwest::Client::new();
+
+    for proxy in [&subscription_proxy, &api_proxy] {
+        let response = client
+            .post(format!("{proxy}/v1/responses"))
+            .header("authorization", session)
+            .header("cookie", cookie)
+            .header("x-grok-session-id", grok_session)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let models = client
+            .get(format!("{proxy}/v1/models"))
+            .header("authorization", session)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(models.status(), 200);
+    }
+
+    let sub = subscription_hits.lock().unwrap();
+    let responses = sub.iter().find(|hit| hit.path == "/v1/responses").unwrap();
+    let forwarded: serde_json::Value = serde_json::from_slice(&responses.body).unwrap();
+    assert_eq!(
+        forwarded["include"],
+        serde_json::json!([
+            "reasoning.encrypted_content",
+            "message.output_text.logprobs",
+            "output.encrypted_content"
+        ])
+    );
+    assert_eq!(forwarded["stream_tool_calls"], true);
+    assert_eq!(forwarded["input"][1]["encrypted_content"], "enc-synthetic");
+    assert_eq!(forwarded["input"][0]["role"], "user");
+    assert_eq!(forwarded["input"][0]["type"], "message");
+    let text = forwarded["input"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(!text.contains("AKIA"), "{text}");
+    assert!(text.contains("@@sv:"), "{text}");
+    assert_eq!(responses.authorization.as_deref(), Some(session));
+    assert_eq!(responses.cookie.as_deref(), Some(cookie));
+    assert_eq!(responses.grok_session.as_deref(), Some(grok_session));
+    assert!(sub.iter().any(|hit| hit.path == "/v1/models"));
+    drop(sub);
+
+    let api_seen = api_hits.lock().unwrap();
+    let responses = api_seen
+        .iter()
+        .find(|hit| hit.path == "/v1/responses")
+        .unwrap();
+    let forwarded: serde_json::Value = serde_json::from_slice(&responses.body).unwrap();
+    assert_eq!(
+        forwarded["include"],
+        serde_json::json!(["message.output_text.logprobs"])
+    );
+    assert_eq!(forwarded["stream_tool_calls"], true);
+    assert_eq!(forwarded["input"][1]["encrypted_content"], "enc-synthetic");
+    let text = forwarded["input"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(!text.contains("AKIA"), "{text}");
+    assert_eq!(responses.authorization.as_deref(), Some(session));
+    assert_eq!(responses.cookie.as_deref(), Some(cookie));
+    assert_eq!(responses.grok_session.as_deref(), Some(grok_session));
+    drop(api_seen);
+
+    let audit = std::fs::read_to_string(&audit_path).unwrap()
+        + &std::fs::read_to_string(dir.join("api-audit.jsonl")).unwrap();
+    assert!(!audit.contains("synthetic-session-7f3a"), "{audit}");
+    assert!(!audit.contains("synthetic-grok-session"), "{audit}");
+    assert!(!audit.contains("AKIA"), "{audit}");
+    let logged = log_lines_containing("synthetic-session-7f3a");
+    assert!(logged.is_empty(), "{logged}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mock upstream puts a synthetic keyword's placeholder in `thinking_delta`.
+/// The client echoes that thinking block on the next turn. The mock must not
+/// see the keyword: thinking is not restored, so the echo is still the placeholder.
+#[tokio::test]
+async fn thinking_round_trip_never_sends_the_keyword_upstream() {
+    let term = "zephyrmarkerqq";
+    let redact = RedactSection {
+        internal_domains: Vec::new(),
+        keyword_terms: vec![term.to_string()],
+        ..RedactSection::default()
+    };
+    let mut engine = build_engine(Vault::ephemeral(), &redact).unwrap();
+    let placeholder = engine
+        .redact_str(&format!("note {term}"))
+        .unwrap()
+        .1
+        .into_iter()
+        .find(|hit| hit.original == term)
+        .expect("keyword hit")
+        .placeholder;
+    let sse = format!(
+        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"consider {placeholder}\"}}}}\n\n"
+    );
+    let (openai, _) = spawn_mock(b"{}".to_vec(), false).await;
+    let (anthropic, seen) = spawn_mock(sse.into_bytes(), true).await;
+    let dir = temp_dir("thinking-round-trip");
+    let state = AppState::new(
+        engine,
+        openai,
+        anthropic,
+        AuditLog::open(&dir.join("audit.jsonl")).unwrap(),
+        30,
+    )
+    .unwrap();
+    let proxy = spawn_proxy(state).await;
+    let client = reqwest::Client::new();
+    let first = client
+        .post(format!("{proxy}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(format!(
+            r#"{{"model":"claude-test","max_tokens":16,"stream":true,"messages":[{{"role":"user","content":"note {term}"}}]}}"#
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let body = first.text().await.unwrap();
+    assert!(
+        !body.contains(term),
+        "thinking was restored to the client: {body}"
+    );
+    assert!(body.contains(&placeholder), "{body}");
+    let echoed = if body.contains(term) {
+        term.to_string()
+    } else {
+        placeholder.clone()
+    };
+    let second = serde_json::json!({
+        "model": "claude-test",
+        "max_tokens": 16,
+        "stream": true,
+        "messages": [
+            {"role": "user", "content": "continue"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": echoed, "signature": "sig-synthetic"},
+                {"type": "text", "text": "ok"}
+            ]}
+        ]
+    });
+    let follow = client
+        .post(format!("{proxy}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(second.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(follow.status(), 200);
+    let hits = seen.lock().unwrap();
+    assert!(hits.len() >= 2, "expected two upstream requests");
+    for hit in hits.iter() {
+        let forwarded = String::from_utf8_lossy(&hit.body);
+        assert!(
+            !forwarded.contains(term),
+            "upstream saw the keyword in thinking echo: {forwarded}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn structural_keyword_is_refused_before_the_upstream() {
+    let _logs = install_logs();
+    let term = "zephyrmarkerqq";
+    let redact = RedactSection {
+        internal_domains: Vec::new(),
+        keyword_terms: vec![term.to_string()],
+        ..RedactSection::default()
+    };
+    let engine = build_engine(Vault::ephemeral(), &redact).unwrap();
+    let (openai, _) = spawn_mock(b"{}".to_vec(), false).await;
+    let (anthropic, seen) = spawn_mock(b"{}".to_vec(), false).await;
+    let dir = temp_dir("structural-refuse");
+    let state = AppState::new(
+        engine,
+        openai,
+        anthropic,
+        AuditLog::open(&dir.join("audit.jsonl")).unwrap(),
+        30,
+    )
+    .unwrap();
+    let proxy = spawn_proxy(state).await;
+    let body = serde_json::json!({
+        "model": "claude-test",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [{"name": term, "description": "runs things"}]
+    });
+    let response = reqwest::Client::new()
+        .post(format!("{proxy}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let text = response.text().await.unwrap();
+    assert!(text.contains("tools.0.name"), "{text}");
+    assert!(!text.contains(term), "{text}");
+    assert!(seen.lock().unwrap().is_empty(), "upstream was contacted");
+    let logged = log_lines_containing("non-text");
+    assert!(logged.contains("tools.0.name"), "{logged}");
+    assert!(!logged.contains(term), "{logged}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn unknown_placeholders_are_counted_without_the_token() {
+    let _logs = install_logs();
+    let redact = RedactSection {
+        internal_domains: Vec::new(),
+        ..RedactSection::default()
+    };
+    let engine = build_engine(Vault::ephemeral(), &redact).unwrap();
+    let token = "@@sv:abcd@@";
+    let (openai, _) = spawn_mock(b"{}".to_vec(), false).await;
+    let (anthropic, _) = spawn_mock(
+        format!(r#"{{"content":[{{"type":"text","text":"see {token}"}}]}}"#).into_bytes(),
+        false,
+    )
+    .await;
+    let dir = temp_dir("unknown-placeholder");
+    let state = AppState::new(
+        engine,
+        openai,
+        anthropic,
+        AuditLog::open(&dir.join("audit.jsonl")).unwrap(),
+        30,
+    )
+    .unwrap();
+    let proxy = spawn_proxy(state).await;
+    let response = reqwest::Client::new()
+        .post(format!("{proxy}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(r#"{"model":"claude-test","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    assert!(text.contains(token), "{text}");
+    let logged = log_lines_containing("unknown_placeholders");
+    assert!(logged.contains("unknown_placeholders=1"), "{logged}");
+    assert!(!logged.contains(token), "{logged}");
     let _ = std::fs::remove_dir_all(&dir);
 }

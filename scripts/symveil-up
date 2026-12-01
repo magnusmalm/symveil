@@ -1,0 +1,264 @@
+#!/bin/sh
+# Start a keyword-mode proxy, then Claude Code in the current directory.
+# The current directory is the project. The state directory holds keywords.txt
+# and the proxy log. This script does not print keyword terms or request bodies.
+#
+# Usage: SYMVEIL_STATE=DIR scripts/symveil-up [claude args...]
+#        scripts/symveil-up DIR [claude args...]
+# The proxy listens on 127.0.0.1:8787 unless SYMVEIL_PORT is set.
+# SYMVEIL_BIN overrides the release binary (tests).
+#
+# Claude Code 2.1.333 server-side auto-mode review sends action verdicts in
+# the response stream. Those verdicts are altered or dropped when they pass
+# through the proxy, and auto mode then breaks. When
+# CLAUDE_CODE_AUTO_MODE_SERVER is unset, this script sets it to 0 before
+# starting Claude. An explicit value, including an empty one, is left as it is.
+set -eu
+
+die() {
+  echo "symveil-up: $*" >&2
+  exit 1
+}
+
+script_dir=$(unset CDPATH; cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
+repo=$(cd -- "$script_dir/.." && pwd -P) || exit 1
+cwd=$(pwd -P) || exit 1
+
+if [ $# -gt 0 ] && [ -d "$1" ]; then
+  state_arg=$1
+  shift
+else
+  state_arg=${SYMVEIL_STATE:-}
+fi
+if [ -z "$state_arg" ]; then
+  die "set SYMVEIL_STATE or pass the state directory"
+fi
+if [ ! -d "$state_arg" ]; then
+  die "state directory does not exist"
+fi
+state=$(cd -- "$state_arg" && pwd -P) || exit 1
+
+case $cwd in
+  "$repo"|"$repo"/*)
+    die "refusing to run inside the symveil repository"
+    ;;
+esac
+case $cwd in
+  "$state"|"$state"/*)
+    die "refusing to run inside the state directory"
+    ;;
+esac
+
+port=${SYMVEIL_PORT:-8787}
+case $port in
+  ''|*[!0-9]*)
+    die "SYMVEIL_PORT is not a number"
+    ;;
+esac
+
+bin=${SYMVEIL_BIN:-$repo/target/release/symveil}
+if [ ! -x "$bin" ]; then
+  die "release build is missing (${bin}). Run cargo build --release --locked in the symveil checkout."
+fi
+if ! command -v curl >/dev/null 2>&1; then
+  die "curl is required to check the proxy"
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  die "python3 is required to read the check report"
+fi
+
+keywords=$state/keywords.txt
+check_err=$state/check.err
+json=$("$bin" check --json --repo "$cwd" --no-learned --keywords "$keywords" 2>"$check_err") || {
+  echo "symveil-up: check failed" >&2
+  if [ -s "$check_err" ]; then
+    cat "$check_err" >&2
+  fi
+  rm -f "$check_err"
+  exit 1
+}
+rm -f "$check_err"
+
+parsed=$(printf '%s\n' "$json" | python3 -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.stderr.write("symveil-up: check report was not json\n")
+    raise SystemExit(1)
+learned = data.get("learned")
+keywords = data.get("keywords")
+if not isinstance(learned, dict) or not isinstance(keywords, dict):
+    sys.stderr.write("symveil-up: check report is missing learned or keywords\n")
+    raise SystemExit(1)
+count = keywords.get("count")
+if type(count) is not int:
+    sys.stderr.write("symveil-up: check report is missing a keyword count\n")
+    raise SystemExit(1)
+sys.stdout.write("yes\n" if learned.get("off") is True else "no\n")
+sys.stdout.write(str(count) + "\n")
+') || die "check report was not readable"
+
+learned=$(printf '%s\n' "$parsed" | awk 'NR == 1 { print; exit }')
+count=$(printf '%s\n' "$parsed" | awk 'NR == 2 { print; exit }')
+if [ "$learned" != yes ]; then
+  die "learned is not off"
+fi
+case $count in
+  ''|*[!0-9]*)
+    die "check did not report a keyword count"
+    ;;
+esac
+if [ "$count" -eq 0 ]; then
+  die "keywords file is empty"
+fi
+
+log=$state/proxy.log
+: >> "$log"
+chmod 600 "$log" || true
+# Only this run's lines. The file is append-only across runs.
+log_start=$(wc -c < "$log" | tr -d ' ')
+case $log_start in
+  ''|*[!0-9]*)
+    log_start=0
+    ;;
+esac
+
+proxy_pid=
+proxy_started=0
+reported=0
+
+# Invoked from the EXIT trap. ShellCheck does not treat trap as a call.
+# shellcheck disable=SC2317,SC2329
+cleanup() {
+  if [ -n "${proxy_pid:-}" ]; then
+    # The proxy may have started a child. The process group is the proxy pid
+    # when setsid is used below.
+    kill -- "-${proxy_pid}" 2>/dev/null || kill "$proxy_pid" 2>/dev/null || true
+    wait "$proxy_pid" 2>/dev/null || true
+    proxy_pid=
+  fi
+}
+
+# Invoked from on_exit. ShellCheck does not treat trap as a call.
+# shellcheck disable=SC2317,SC2329
+summarize() {
+  # tracing_subscriber::fmt (full, target hidden) writes one line:
+  #   <timestamp> INFO proxied method=POST path=/v1/messages redactions=N
+  #   binaries=N streaming=true status=200 request_encoding="identity"
+  # The message is the bare word proxied, then key=value fields. It is not
+  # at the end of the line. request_encoding is Debug-formatted, so its
+  # value is quoted; status and redactions are bare numbers.
+  start=$((log_start + 1))
+  tail -c "+${start}" "$log" | awk '
+    $0 ~ /(^|[[:space:]])proxied([[:space:]]|$)/ &&
+      $0 ~ /(^|[[:space:]])method=/ &&
+      $0 ~ /(^|[[:space:]])path=\/v1\// {
+      requests++
+      n = split($0, fields, " ")
+      for (i = 1; i <= n; i++) {
+        if (fields[i] ~ /^status=/) {
+          split(fields[i], kv, "=")
+          status_count[kv[2]]++
+          status_seen[kv[2]] = 1
+        }
+        if (fields[i] ~ /^redactions=/) {
+          split(fields[i], kv, "=")
+          redactions += kv[2]
+        }
+      }
+    }
+    END {
+      text = "none"
+      nkeys = 0
+      for (key in status_seen) {
+        nkeys++
+        ordered[nkeys] = key
+      }
+      for (i = 1; i <= nkeys; i++) {
+        for (j = i + 1; j <= nkeys; j++) {
+          if (ordered[j] + 0 < ordered[i] + 0) {
+            tmp = ordered[i]
+            ordered[i] = ordered[j]
+            ordered[j] = tmp
+          }
+        }
+      }
+      if (nkeys > 0) {
+        text = ""
+        for (i = 1; i <= nkeys; i++) {
+          if (i > 1) {
+            text = text ","
+          }
+          text = text ordered[i] ":" status_count[ordered[i]]
+        }
+      }
+      printf "symveil-up: requests=%d statuses=%s redactions=%d\n", requests + 0, text, redactions + 0
+    }
+  '
+}
+
+# Invoked from the EXIT trap. ShellCheck does not treat trap as a call.
+# shellcheck disable=SC2317,SC2329
+on_exit() {
+  cleanup
+  if [ "${proxy_started:-0}" -eq 1 ] && [ "${reported:-0}" -eq 0 ]; then
+    reported=1
+    summarize || true
+  fi
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if ! command -v setsid >/dev/null 2>&1; then
+  die "setsid is required to stop the proxy"
+fi
+NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info \
+  setsid "$bin" proxy \
+    --repo "$cwd" \
+    --port "$port" \
+    --no-learned \
+    --keywords "$keywords" \
+    --anthropic-base https://api.anthropic.com \
+    --openai-base https://api.openai.com \
+    >>"$log" 2>&1 &
+proxy_pid=$!
+printf '%s\n' "$proxy_pid" > "$state/proxy.pid"
+chmod 600 "$state/proxy.pid" || true
+
+origin="http://127.0.0.1:${port}"
+ready=0
+i=0
+while [ "$i" -lt 50 ]; do
+  if ! kill -0 "$proxy_pid" 2>/dev/null; then
+    break
+  fi
+  if curl --proto '=http,https' -fsS --max-time 1 "${origin}/health" 2>/dev/null \
+    | grep -q '"status":"ok"'; then
+    ready=1
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.1
+done
+if [ "$ready" -ne 1 ]; then
+  die "proxy did not become ready"
+fi
+
+proxy_started=1
+export SYMVEIL_HOST=127.0.0.1
+export SYMVEIL_PORT="$port"
+unset SYMVEIL_PROXY || true
+# Server-side auto-mode review in Claude Code 2.1.333 rides the response
+# stream. Leave an explicit value alone, including empty.
+if [ -z "${CLAUDE_CODE_AUTO_MODE_SERVER+x}" ]; then
+  export CLAUDE_CODE_AUTO_MODE_SERVER=0
+fi
+set +e
+"$script_dir/symveil-claude" --disallowed-tools "WebFetch,WebSearch" "$@"
+claude_status=$?
+set -e
+exit "$claude_status"

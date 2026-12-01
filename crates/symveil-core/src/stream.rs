@@ -1,6 +1,7 @@
 //! Streaming restore.
 //!
-//! A placeholder is the fixed ASCII token `@@sv:` + 8 hex digits + `@@` (15 bytes).
+//! A placeholder is `@@sv:` + hex + `@@`. New tokens are 16 hex digits. Tokens
+//! minted before the keyed placeholder are 8 hex digits and still restore.
 //! Chunk boundaries can land inside that token, or inside a UTF-8 scalar that sits
 //! next to it. `ByteRestorer` holds back an incomplete UTF-8 tail and any suffix
 //! that is still a legal prefix of a placeholder, then emits the restored prefix.
@@ -22,6 +23,8 @@ pub struct StreamRestorer {
     map: HashMap<String, String>,
     json_escape: bool,
     restored: usize,
+    unknown: usize,
+    carry_unknown: usize,
 }
 
 impl StreamRestorer {
@@ -31,6 +34,8 @@ impl StreamRestorer {
             map,
             json_escape,
             restored: 0,
+            unknown: 0,
+            carry_unknown: 0,
         }
     }
 
@@ -44,18 +49,31 @@ impl StreamRestorer {
         let mut data = String::with_capacity(self.carry.len() + chunk.len());
         data.push_str(&self.carry);
         data.push_str(chunk);
-        let (emit, hold, restored) = restore_with_hold(&data, &self.map, self.json_escape);
+        let (emit, hold, restored, unknown) = restore_with_hold(&data, &self.map, self.json_escape);
         self.restored += restored;
+        self.unknown += unknown;
         self.carry = hold;
         emit
     }
 
     pub fn finish(&mut self) -> String {
-        std::mem::take(&mut self.carry)
+        let carry = std::mem::take(&mut self.carry);
+        if carry.contains("@@sv:") {
+            self.carry_unknown += 1;
+        }
+        carry
     }
 
     pub fn restored(&self) -> usize {
         self.restored
+    }
+
+    pub fn unknown(&self) -> usize {
+        self.unknown + self.carry_unknown
+    }
+
+    fn carry_unknown(&self) -> usize {
+        self.carry_unknown
     }
 }
 
@@ -100,6 +118,10 @@ impl ByteRestorer {
     pub fn restored(&self) -> usize {
         self.inner.restored()
     }
+
+    pub fn unknown(&self) -> usize {
+        self.inner.unknown()
+    }
 }
 
 pub fn restore_all(
@@ -107,21 +129,49 @@ pub fn restore_all(
     map: &HashMap<String, String>,
     json_escape: bool,
 ) -> (Vec<u8>, usize) {
+    let (out, restored, _) = restore_bytes(bytes, map, json_escape);
+    (out, restored)
+}
+
+fn restore_bytes(
+    bytes: &[u8],
+    map: &HashMap<String, String>,
+    json_escape: bool,
+) -> (Vec<u8>, usize, usize) {
     let mut restorer = ByteRestorer::new(map.clone(), json_escape);
     let mut out = restorer.push(bytes);
     out.push_str(&restorer.finish());
-    let restored = restorer.restored();
-    (out.into_bytes(), restored)
+    (out.into_bytes(), restorer.restored(), restorer.unknown())
+}
+
+/// Restore a response body. Free-text strings are restored. Fields that the
+/// request walker forwards unchanged — thinking, signatures, citations,
+/// reasoning summaries, encrypted content, server-tool inputs — stay
+/// byte-identical, including any placeholder the upstream echoed.
+pub fn restore_response_body(
+    bytes: &[u8],
+    map: &HashMap<String, String>,
+    json_escape: bool,
+) -> (Vec<u8>, usize, usize) {
+    let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
+        return restore_bytes(bytes, map, json_escape);
+    };
+    let mut walk = Walk::default();
+    restore_tree(&mut value, map, None, &mut walk);
+    match serde_json::to_vec(&value) {
+        Ok(out) => (out, walk.restored, walk.unknown),
+        Err(_) => restore_bytes(bytes, map, json_escape),
+    }
 }
 
 pub fn placeholder_ranges(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut ranges = Vec::new();
     let mut i = 0;
-    while i + TOKEN_LEN <= bytes.len() {
-        if token_key_at(text, i).is_some() {
-            ranges.push((i, i + TOKEN_LEN));
-            i += TOKEN_LEN;
+    while i < bytes.len() {
+        if let Some((_, len)) = token_at(text, i) {
+            ranges.push((i, i + len));
+            i += len;
             continue;
         }
         i += 1;
@@ -140,11 +190,12 @@ fn restore_with_hold(
     input: &str,
     map: &HashMap<String, String>,
     json_escape_replacements: bool,
-) -> (String, String, usize) {
+) -> (String, String, usize, usize) {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     let mut restored = 0;
+    let mut unknown = 0;
     while i < bytes.len() {
         if bytes[i] != b'@' {
             match input[i..].find('@') {
@@ -159,8 +210,8 @@ fn restore_with_hold(
             }
             continue;
         }
-        if let Some(key) = token_key_at(input, i) {
-            let raw = &input[i..i + TOKEN_LEN];
+        if let Some((key, len)) = token_at(input, i) {
+            let raw = &input[i..i + len];
             if let Some(original) = map.get(&key) {
                 if json_escape_replacements {
                     out.push_str(&json_escape(original));
@@ -170,37 +221,74 @@ fn restore_with_hold(
                 restored += 1;
             } else {
                 out.push_str(raw);
+                unknown += 1;
             }
-            i += TOKEN_LEN;
+            i += len;
+            continue;
+        }
+        if let Some(len) = malformed_token_len(input, i) {
+            out.push_str(&input[i..i + len]);
+            unknown += 1;
+            i += len;
             continue;
         }
         if is_incomplete_prefix(&input[i..]) {
-            return (out, input[i..].to_string(), restored);
+            return (out, input[i..].to_string(), restored, unknown);
         }
         out.push('@');
         i += 1;
     }
-    (out, String::new(), restored)
+    (out, String::new(), restored, unknown)
 }
 
-fn token_key_at(input: &str, i: usize) -> Option<String> {
+/// Keyed tokens are 16 hex digits. Legacy tokens are 8. The key is lowercase.
+fn token_at(input: &str, i: usize) -> Option<(String, usize)> {
     let bytes = input.as_bytes();
-    if i + TOKEN_LEN > bytes.len() {
+    if i + 5 > bytes.len() || &bytes[i..i + 5] != b"@@sv:" {
         return None;
     }
-    if &bytes[i..i + 5] != b"@@sv:" || &bytes[i + 13..i + 15] != b"@@" {
+    for hex_len in [16usize, 8usize] {
+        let total = 5 + hex_len + 2;
+        if i + total > bytes.len() {
+            continue;
+        }
+        if &bytes[i + 5 + hex_len..i + total] != b"@@" {
+            continue;
+        }
+        let hex = &bytes[i + 5..i + 5 + hex_len];
+        if !hex.iter().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let mut owned = hex.to_vec();
+        for byte in &mut owned {
+            *byte = byte.to_ascii_lowercase();
+        }
+        let hex = std::str::from_utf8(&owned).ok()?;
+        return Some((format!("@@sv:{hex}@@"), total));
+    }
+    None
+}
+
+/// `@@sv:` + hex + `@@` whose hex length is neither 8 nor 16.
+fn malformed_token_len(input: &str, i: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if i + 7 > bytes.len() || &bytes[i..i + 5] != b"@@sv:" {
         return None;
     }
-    if !bytes[i + 5..i + 13].iter().all(|b| b.is_ascii_hexdigit()) {
+    let mut hex_len = 0usize;
+    while i + 5 + hex_len < bytes.len()
+        && hex_len < 64
+        && bytes[i + 5 + hex_len].is_ascii_hexdigit()
+    {
+        hex_len += 1;
+    }
+    if hex_len == 0 || hex_len == 8 || hex_len == 16 {
         return None;
     }
-    let mut hex = [0u8; 8];
-    hex.copy_from_slice(&bytes[i + 5..i + 13]);
-    for byte in &mut hex {
-        *byte = byte.to_ascii_lowercase();
+    if i + 5 + hex_len + 2 <= bytes.len() && &bytes[i + 5 + hex_len..i + 5 + hex_len + 2] == b"@@" {
+        return Some(5 + hex_len + 2);
     }
-    let hex = std::str::from_utf8(&hex).ok()?;
-    Some(format!("@@sv:{hex}@@"))
+    None
 }
 
 fn is_incomplete_prefix(text: &str) -> bool {
@@ -216,10 +304,14 @@ fn is_incomplete_prefix(text: &str) -> bool {
         return false;
     }
     let rest = &bytes[5..];
-    if rest.len() <= 8 {
-        return rest.iter().all(|byte| byte.is_ascii_hexdigit());
+    if rest.iter().all(|byte| byte.is_ascii_hexdigit()) && rest.len() <= 16 {
+        return true;
     }
-    rest.len() == 9 && rest[..8].iter().all(|byte| byte.is_ascii_hexdigit()) && rest[8] == b'@'
+    let hex_len = rest
+        .iter()
+        .take_while(|byte| byte.is_ascii_hexdigit())
+        .count();
+    (hex_len == 8 || hex_len == 16) && rest.len() == hex_len + 1 && rest[hex_len] == b'@'
 }
 
 fn drain_valid_utf8(pending: &mut Vec<u8>) -> String {
@@ -273,6 +365,7 @@ pub struct SseRestorer {
     mode: Mode,
     lanes: HashMap<StreamId, Lane>,
     extra_restored: usize,
+    extra_unknown: usize,
     raw: Option<ByteRestorer>,
 }
 
@@ -303,6 +396,9 @@ enum StreamId {
     ChatRefusal {
         choice: u64,
     },
+    // Kept so a future lane can flush them. These streams are not restored:
+    // the request walker forwards them unchanged, so the response must too.
+    #[allow(dead_code)]
     ChatReasoning {
         choice: u64,
     },
@@ -310,6 +406,7 @@ enum StreamId {
         choice: u64,
         tool: u64,
     },
+    #[allow(dead_code)]
     ChatToolName {
         choice: u64,
         tool: u64,
@@ -329,6 +426,7 @@ enum StreamId {
 enum AnthropicField {
     Text,
     PartialJson,
+    #[allow(dead_code)]
     Thinking,
 }
 
@@ -347,6 +445,7 @@ impl SseRestorer {
             mode: Mode::Detect,
             lanes: HashMap::new(),
             extra_restored: 0,
+            extra_unknown: 0,
             raw: None,
         }
     }
@@ -409,6 +508,19 @@ impl SseRestorer {
         self.extra_restored + lanes + raw
     }
 
+    pub fn unknown(&self) -> usize {
+        // Complete tokens are counted while the JSON is walked. Lane counters
+        // would count those same tokens again, so only a fragment still held
+        // when the stream ends is added here.
+        let carried = self
+            .lanes
+            .values()
+            .map(|lane| lane.restorer.carry_unknown())
+            .sum::<usize>();
+        let raw = self.raw.as_ref().map(ByteRestorer::unknown).unwrap_or(0);
+        self.extra_unknown + carried + raw
+    }
+
     fn raw_mut(&mut self) -> &mut ByteRestorer {
         if self.raw.is_none() {
             self.raw = Some(ByteRestorer::new(self.map.clone(), self.json_escape));
@@ -437,8 +549,10 @@ impl SseRestorer {
             return render_raw_event(event);
         }
         let Ok(mut value) = serde_json::from_str::<Value>(&parsed.data) else {
-            let (text, count) = restore_in_string(&parsed.data, &self.map, self.json_escape);
+            let (text, count, unknown) =
+                restore_in_string(&parsed.data, &self.map, self.json_escape);
             self.extra_restored += count;
+            self.extra_unknown += unknown;
             return render_event(&parsed, &text);
         };
         let prefixes = self.restore_value(&mut value, parsed.event_name.as_deref());
@@ -460,7 +574,10 @@ impl SseRestorer {
         } else {
             String::new()
         };
-        self.extra_restored += restore_tree(value, &self.map);
+        let mut walk = Walk::default();
+        restore_tree(value, &self.map, None, &mut walk);
+        self.extra_restored += walk.restored;
+        self.extra_unknown += walk.unknown;
         prefixes
     }
 
@@ -477,7 +594,9 @@ impl SseRestorer {
             return self.flush_where(|id| matches!(id, StreamId::Anthropic { .. }));
         }
         if is_response_delta(kind) {
-            self.restore_response_delta(value, kind, sse_event);
+            if !sealed_delta(kind) {
+                self.restore_response_delta(value, kind, sse_event);
+            }
             return String::new();
         }
         if kind == "response.output_item.done" {
@@ -537,7 +656,6 @@ impl SseRestorer {
         for (field, id) in [
             ("content", StreamId::ChatContent { choice }),
             ("refusal", StreamId::ChatRefusal { choice }),
-            ("reasoning_content", StreamId::ChatReasoning { choice }),
         ] {
             if let Some(fragment) = take_string(delta, field) {
                 let emit = self.push_lane(id, &fragment, sse_event, None, closing);
@@ -562,16 +680,6 @@ impl SseRestorer {
                 );
                 set_string(function, "arguments", emit);
             }
-            if let Some(fragment) = take_string(function, "name") {
-                let emit = self.push_lane(
-                    StreamId::ChatToolName { choice, tool },
-                    &fragment,
-                    sse_event,
-                    None,
-                    closing,
-                );
-                set_string(function, "name", emit);
-            }
         }
     }
 
@@ -588,7 +696,9 @@ impl SseRestorer {
         let (field_name, field) = match kind.as_str() {
             "text_delta" => ("text", AnthropicField::Text),
             "input_json_delta" => ("partial_json", AnthropicField::PartialJson),
-            "thinking_delta" => ("thinking", AnthropicField::Thinking),
+            // thinking_delta stays byte-identical. The signature covers those
+            // bytes, and the client echoes the block on the next turn.
+            "thinking_delta" => return,
             _ => return,
         };
         if let Some(fragment) = take_string(delta, field_name) {
@@ -842,38 +952,140 @@ fn continuation_frame(
     render_event(&parsed, &parsed.data)
 }
 
-fn restore_tree(value: &mut Value, map: &HashMap<String, String>) -> usize {
+#[derive(Default)]
+struct Walk {
+    restored: usize,
+    unknown: usize,
+}
+
+fn restore_tree(
+    value: &mut Value,
+    map: &HashMap<String, String>,
+    parent_type: Option<&str>,
+    walk: &mut Walk,
+) {
     match value {
-        Value::String(_) => 0,
-        Value::Array(items) => items.iter_mut().map(|item| restore_tree(item, map)).sum(),
+        Value::Array(items) => {
+            for item in items {
+                restore_tree(item, map, parent_type, walk);
+            }
+        }
         Value::Object(fields) => {
-            let mut count = 0;
-            for (key, child) in fields.iter_mut() {
+            let ty = fields
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if ty.as_deref().is_some_and(sealed_response_type) {
+                walk.unknown += count_unknown_value(value, map);
+                return;
+            }
+            let keys: Vec<String> = fields.keys().cloned().collect();
+            for key in keys {
+                if sealed_response_key(ty.as_deref().or(parent_type), &key) {
+                    if let Some(child) = fields.get(&key) {
+                        walk.unknown += count_unknown_value(child, map);
+                    }
+                    continue;
+                }
+                let Some(child) = fields.get_mut(&key) else {
+                    continue;
+                };
                 if let Value::String(text) = child {
                     let escape = key == "arguments" || key == "partial_json";
-                    let (restored, found) = restore_in_string(text, map, escape);
-                    count += found;
+                    let (restored, found, unknown) = restore_in_string(text, map, escape);
+                    walk.restored += found;
+                    walk.unknown += unknown;
                     if restored != *text {
                         *text = restored;
                     }
                 } else {
-                    count += restore_tree(child, map);
+                    restore_tree(child, map, ty.as_deref(), walk);
                 }
             }
-            count
         }
+        Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Objects the request walker does not redact, so a restored secret would be
+/// echoed upstream on the next turn.
+fn sealed_response_type(ty: &str) -> bool {
+    matches!(ty, "thinking" | "redacted_thinking")
+}
+
+fn sealed_delta(kind: &str) -> bool {
+    let kind = kind.to_ascii_lowercase();
+    kind.contains("reasoning")
+        || kind.contains("encrypted")
+        || kind.contains("thinking")
+        || kind.contains("citation")
+}
+
+fn sealed_response_key(parent_type: Option<&str>, key: &str) -> bool {
+    match key {
+        "signature" | "encrypted_content" | "reasoning_content" | "citations" | "thinking"
+        | "summary" | "metadata" | "mcp_servers" | "name" | "id" | "role" | "type" | "model"
+        | "tool_use_id" | "tool_call_id" | "call_id" => true,
+        "data" if parent_type == Some("redacted_thinking") => true,
+        "input" if parent_type.is_some_and(server_tool_input) => true,
+        "delta" if parent_type.is_some_and(sealed_delta) => true,
+        _ => false,
+    }
+}
+
+fn server_tool_input(ty: &str) -> bool {
+    ty == "server_tool_use" || (ty.ends_with("_tool_use") && ty != "tool_use")
+}
+
+fn count_unknown_value(value: &Value, map: &HashMap<String, String>) -> usize {
+    match value {
+        Value::String(text) => count_unknown_tokens(text, map),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| count_unknown_value(item, map))
+            .sum(),
+        Value::Object(fields) => fields
+            .values()
+            .map(|child| count_unknown_value(child, map))
+            .sum(),
         Value::Null | Value::Bool(_) | Value::Number(_) => 0,
     }
+}
+
+fn count_unknown_tokens(text: &str, map: &HashMap<String, String>) -> usize {
+    let (_, _, _, unknown) = restore_with_hold(text, map, false);
+    // A trailing fragment is not restored. Count it when it looks like a token.
+    let trailing = if text.contains("@@sv:") {
+        let bytes = text.as_bytes();
+        let mut unknown = unknown;
+        if let Some(start) = text.rfind("@@sv:") {
+            if token_at(text, start).is_none() && malformed_token_len(text, start).is_none() {
+                let rest = &bytes[start..];
+                if !rest.ends_with(b"@@") {
+                    unknown += 1;
+                }
+            }
+        }
+        unknown
+    } else {
+        unknown
+    };
+    trailing
 }
 
 fn restore_in_string(
     text: &str,
     map: &HashMap<String, String>,
     json_escape_replacements: bool,
-) -> (String, usize) {
-    let (mut emit, hold, count) = restore_with_hold(text, map, json_escape_replacements);
+) -> (String, usize, usize) {
+    let (mut emit, hold, count, unknown) = restore_with_hold(text, map, json_escape_replacements);
+    let unknown = if hold.contains("@@sv:") {
+        unknown + 1
+    } else {
+        unknown
+    };
     emit.push_str(&hold);
-    (emit, count)
+    (emit, count, unknown)
 }
 
 fn take_string(value: &mut Value, field: &str) -> Option<String> {
@@ -1133,6 +1345,7 @@ mod tests {
         let out = restorer.push("@@sv:0123abcd@@");
         assert_eq!(out, "@@sv:0123abcd@@");
         assert_eq!(restorer.restored(), 0);
+        assert_eq!(restorer.unknown(), 1);
     }
 
     #[test]
@@ -1141,7 +1354,8 @@ mod tests {
         let token = vault
             .assign("aurora_rcc_enable_pll", Category::Function, None)
             .unwrap();
-        let upper = token.replace(&token[5..13], &token[5..13].to_ascii_uppercase());
+        let hex = &token[5..token.len() - 2];
+        let upper = token.replace(hex, &hex.to_ascii_uppercase());
         let mut restorer = StreamRestorer::new(vault.restore_map(), false);
         assert_eq!(restorer.push(&upper), "aurora_rcc_enable_pll");
     }
@@ -1339,11 +1553,77 @@ mod tests {
             serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":right}}),
         );
         let (body, _) = feed(&map, &sse, 1);
-        assert_eq!(
-            joined_text(&body, "thinking"),
-            "think AKIAIOSFODNN7EXAMPLE."
+        let joined = joined_text(&body, "thinking");
+        assert_eq!(joined, logical);
+        assert!(joined.contains(&ph), "{joined}");
+        assert!(!body.contains("AKIAIOSFODNN7EXAMPLE"), "{body}");
+    }
+
+    #[test]
+    fn passthrough_fields_keep_placeholders_and_free_text_restores() {
+        let mut vault = Vault::ephemeral();
+        let ph = vault
+            .assign(
+                "zephyrmarkerqq",
+                Category::Identifier,
+                Some("keyword".into()),
+            )
+            .unwrap();
+        let map = vault.restore_map();
+        let message = serde_json::json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": format!("consider {ph}"), "signature": format!("sig-{ph}")},
+                {"type": "redacted_thinking", "data": ph},
+                {"type": "text", "text": format!("see {ph}"), "citations": [{"cited_text": ph, "title": ph}]},
+                {"type": "server_tool_use", "id": "srv", "name": "web_search", "input": {"query": ph}},
+                {"type": "tool_use", "id": "tu", "name": "Bash", "input": {"query": ph}},
+                {"type": "reasoning", "encrypted_content": ph, "summary": [{"type": "summary_text", "text": ph}], "content": [{"type": "reasoning_text", "text": format!("note {ph}")}]}
+            ]
+        });
+        let raw = serde_json::to_vec(&message).unwrap();
+        let (out, restored, unknown) = restore_response_body(&raw, &map, false);
+        assert_eq!(unknown, 0, "known placeholders are not unknown");
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        let content = value["content"].as_array().unwrap();
+        assert_eq!(content[0]["thinking"], format!("consider {ph}"));
+        assert_eq!(content[0]["signature"], format!("sig-{ph}"));
+        assert_eq!(content[1]["data"], ph);
+        assert_eq!(content[2]["text"], "see zephyrmarkerqq");
+        assert_eq!(content[2]["citations"][0]["cited_text"], ph);
+        assert_eq!(content[2]["citations"][0]["title"], ph);
+        assert_eq!(content[3]["input"]["query"], ph);
+        assert_eq!(content[4]["input"]["query"], "zephyrmarkerqq");
+        assert_eq!(content[5]["encrypted_content"], ph);
+        assert_eq!(content[5]["summary"][0]["text"], ph);
+        assert_eq!(content[5]["content"][0]["text"], "note zephyrmarkerqq");
+        assert!(restored >= 3, "{restored}");
+
+        let sse = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"see {ph}\",\"reasoning_content\":\"think {ph}\"}}}}]}}\n\n\
+             data: {{\"type\":\"response.output_text.delta\",\"delta\":\"out {ph}\"}}\n\n\
+             data: {{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"sum {ph}\"}}\n\n"
         );
-        assert!(!body.contains("@@sv:"));
+        let (body, _) = feed(&map, &sse, 3);
+        assert!(body.contains("see zephyrmarkerqq"), "{body}");
+        assert!(body.contains(&format!("think {ph}")), "{body}");
+        assert!(!body.contains("think zephyrmarkerqq"), "{body}");
+        assert!(body.contains("out zephyrmarkerqq"), "{body}");
+        assert!(body.contains(&format!("sum {ph}")), "{body}");
+        assert!(!body.contains("sum zephyrmarkerqq"), "{body}");
+    }
+
+    #[test]
+    fn malformed_and_unknown_placeholders_are_counted() {
+        let map = HashMap::new();
+        let body = br#"{"content":[{"type":"text","text":"@@sv:abcd@@ and @@sv:0123abcd@@"}]}"#;
+        let (out, restored, unknown) = restore_response_body(body, &map, false);
+        assert_eq!(restored, 0);
+        assert_eq!(unknown, 2);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("@@sv:abcd@@"), "{text}");
+        assert!(text.contains("@@sv:0123abcd@@"), "{text}");
     }
 
     fn feed(map: &HashMap<String, String>, sse: &str, window: usize) -> (String, usize) {

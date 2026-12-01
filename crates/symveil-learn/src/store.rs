@@ -14,7 +14,10 @@ use symveil_detect::learned::{
 };
 use symveil_detect::literals::{escape_literal, literal_is_match, literal_pattern};
 
+use symveil_detect::vocabulary::{is_dropped_host, is_dropped_symbol};
+
 use crate::model::{Decision, DecisionAction, LearnCategory};
+use crate::stoplist::{is_calendar, is_common, is_stopped};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -97,18 +100,30 @@ pub fn file_from_decisions(decisions: &[Decision]) -> Result<LearnedFile> {
             DecisionAction::Redact => match filed_category(decision) {
                 LearnCategory::Name => {
                     check_term(&decision.text)?;
-                    push_unique(&mut names.terms, &mut seen_terms, &decision.text);
+                    // Generic English and API field names are not company or
+                    // product terms. Drop the term and keep the rest of the
+                    // file: one word such as `content` must not abort the save.
+                    if !generic_name_term(&decision.text) {
+                        push_unique(&mut names.terms, &mut seen_terms, &decision.text);
+                    }
                 }
                 LearnCategory::Person => {
                     check_person(&decision.text)?;
                     push_unique(&mut names.people, &mut seen_people, &decision.text);
                 }
-                LearnCategory::Symbol => symbols.push(rule(decision)?),
-                LearnCategory::Secret
-                | LearnCategory::Email
-                | LearnCategory::Ip
-                | LearnCategory::Host
-                | LearnCategory::Domain => secrets.push(rule(decision)?),
+                LearnCategory::Symbol => {
+                    if !is_dropped_symbol(&decision.text) {
+                        symbols.push(rule(decision)?);
+                    }
+                }
+                LearnCategory::Host | LearnCategory::Domain => {
+                    if !is_dropped_host(&decision.text) {
+                        secrets.push(rule(decision)?);
+                    }
+                }
+                LearnCategory::Secret | LearnCategory::Email | LearnCategory::Ip => {
+                    secrets.push(rule(decision)?);
+                }
             },
         }
     }
@@ -478,6 +493,11 @@ fn check_term(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Programming keywords, ordinary words, calendar names, and API field names.
+fn generic_name_term(text: &str) -> bool {
+    is_stopped(text) || is_common(text) || is_calendar(text)
+}
+
 fn check_person(text: &str) -> Result<()> {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.is_empty() {
@@ -646,6 +666,47 @@ mod tests {
             .any(|rule| rule.regex.contains("AKIAIOSFODNN7EXAMPLE")));
         let again = load_round_trip(&text);
         assert!(again.iter().any(|decision| decision.text == "Exempla"));
+    }
+
+    #[test]
+    fn generic_schema_words_are_not_name_terms() {
+        let words = [
+            "type",
+            "role",
+            "content",
+            "text",
+            "message",
+            "system",
+            "input",
+            "user",
+            "assistant",
+            "model",
+            "name",
+            "tools",
+            "function",
+            "output",
+            "threshold",
+            "Monday",
+        ];
+        let mut decisions = vec![Decision::new(
+            DecisionAction::Redact,
+            LearnCategory::Name,
+            "Exempla",
+        )];
+        for word in words {
+            decisions.push(Decision::new(
+                DecisionAction::Redact,
+                LearnCategory::Name,
+                word,
+            ));
+            decisions.push(Decision::new(
+                DecisionAction::Redact,
+                LearnCategory::Name,
+                word.to_ascii_uppercase(),
+            ));
+        }
+        let file = file_from_decisions(&decisions).unwrap();
+        assert_eq!(file.names.terms, vec!["Exempla".to_string()]);
     }
 
     fn load_round_trip(text: &str) -> Vec<Decision> {

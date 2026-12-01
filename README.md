@@ -94,7 +94,7 @@ Verify the settings before starting the proxy:
 ./target/release/symveil check --repo .
 ```
 
-`check` prints the config `proxy` will use and does not listen. The report names the config file, or says that none was found and defaults are in use. It names the repo root, the vault, and the audit log, and whether those files exist and are writable. When `audit_buffered` is true, the report says a crash can lose the last lines still in the buffer. It names the binary mode, which personal-data detectors are on, `internal_domains`, and the counts of `names.terms` and `names.people`. Counts only: the names are not printed. It names the learned-file path, whether that file loaded, and its mode. The learned counts are the rows the proxy enforces: `terms` and `people` (name matcher), `secrets`, `emails`, `ips`, `hosts`, `domains`, and `symbols` (one literal automaton, plus any real regex), and `keeps` (allow list). `skips` are remembered and are not rules. Counts only: the values are not printed. The line also has the upstream bases, the listen port, and whether the port is free.
+`check` prints the config `proxy` will use and does not listen. The report names the config file, or says that none was found and defaults are in use. It names the repo root, the vault, and the audit log, and whether those files exist and are writable. When `audit_buffered` is true, the report says a crash can lose the last lines still in the buffer. It names the binary mode, which personal-data detectors are on, `internal_domains`, and the counts of `names.terms` and `names.people`. Counts only: the names are not printed. It names the learned-file path, whether that file loaded, and its mode. The learned counts are the rows the proxy enforces: `terms` and `people` (name matcher), `secrets`, `emails`, `ips`, `hosts`, `domains`, and `symbols` (one literal automaton, plus any real regex), and `keeps` (allow list). `skips` are remembered and are not rules. `common_words` is how many symbol, host, and domain rules are in the file and are not enforced, because they are ordinary English, a Claude or OpenAI tool name, a JSON Schema keyword, an agent field name, or a very short token. Counts only: the values are not printed. The line also has the upstream bases, the listen port, and whether the port is free.
 
 Warnings are part of the report. The process still exits 0. `--strict` exits 2 when any warning is present:
 
@@ -125,11 +125,11 @@ export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 ```
 
-`ANTHROPIC_BASE_URL` has no `/v1` suffix; the Anthropic SDK appends `/v1/messages` itself. OpenAI-compatible clients, including Chat Completions and the Responses API, use the `/v1` base. The `Authorization` and `x-api-key` headers are forwarded and are not logged.
+`ANTHROPIC_BASE_URL` has no `/v1` suffix; Claude Code appends `/v1/messages` and `/v1/messages/count_tokens` itself, including `?beta=true` on inference. OpenAI-compatible clients, including Chat Completions and the Responses API, use the `/v1` base. `Authorization`, `x-api-key`, `anthropic-beta`, and `anthropic-version` are forwarded as opaque bytes and are not logged. A streamed `text/event-stream` reply is restored as it arrives. `HEAD /api/hello` is not a `/v1` path, so the proxy answers 404; Claude Code treats that probe as optional.
 
 | Client path | Upstream |
 | --- | --- |
-| `POST /v1/messages` | `https://api.anthropic.com` |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | `https://api.anthropic.com` |
 | `POST /v1/chat/completions`, `POST /v1/responses`, other `/v1/*` | `https://api.openai.com` |
 
 Override the upstream origin with `--openai-base` or `--anthropic-base` (no trailing `/v1`). `GET /health` returns `{"status":"ok"}`.
@@ -146,11 +146,15 @@ scripts/symveil-grok -p "Explain this repo."
 SYMVEIL_PORT=8790 scripts/symveil-claude
 ```
 
-`scripts/symveil-claude` sets `ANTHROPIC_BASE_URL` to that origin, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and `ENABLE_CLAUDEAI_MCP_SERVERS=false`, and it passes `--strict-mcp-config`. Extra arguments are forwarded to `claude`.
+`scripts/symveil-claude` is the subscription launch path for the real project. It unsets `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` for that process, so a shell key cannot replace the claude.ai login. In `claude -p`, a set `ANTHROPIC_API_KEY` is always used. It sets `ANTHROPIC_BASE_URL` to the proxy origin with no `/v1` suffix, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, `DISABLE_AUTOUPDATER=1`, `ENABLE_CLAUDEAI_MCP_SERVERS=false`, `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1`, and `CLAUDE_CODE_DISABLE_ARTIFACT=1`. It passes `--strict-mcp-config` and a one-session `--settings` file whose `env.ANTHROPIC_BASE_URL` is the proxy origin. Extra arguments are forwarded to `claude`. It does not print the login or a key. Before starting, it prints the names of the environment variables it hands to `claude` and `ANTHROPIC_BASE_URL=set proxy-match=yes`, and it exits if that variable is not the proxy origin. A settings file that sets `env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_API_KEY`, `env.ANTHROPIC_AUTH_TOKEN`, `apiKeyHelper`, or `CLAUDE_CODE_USE_*` also makes it exit. The report names the file and the key, not the value. A set `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, or `CLAUDE_CODE_USE_ANTHROPIC_AWS` in the process environment does the same.
 
-Claude Code can also load claude.ai MCP connectors. Those calls go to claude.ai and bypass SymVeil. The script turns the connectors off. Leaving one enabled sends that traffic around the proxy.
+Confirm the billing source inside Claude Code with `/status`. The Status tab should show `Anthropic base URL` as the proxy, and `Login method` as the claude.ai account. A line naming `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or an `apiKeyHelper` means the subscription is not the credential. An `apiKeyHelper` in settings is not cleared by the script.
 
-`scripts/symveil-grok` sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/v1`, `GROK_MODELS_LIST_URL` to `<origin>/v1/models`, and `GROK_REQUEST_COMPRESSION=0`. Extra arguments are forwarded to `grok`. Compression stays off in the client so a coding the proxy does not know is not sent. The proxy still accepts `zstd`, `gzip`, `deflate`, and `br` when a request uses them. See [Compressed bodies](#compressed-bodies).
+Unified Grok 2.0.6 is not this path. Its subscription model calls do not go through the local proxy. See [Grok Build](#grok-build).
+
+`scripts/symveil-grok` is the launch path. On a non-unified grok it sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/v1`, `GROK_MODELS_LIST_URL` to `<origin>/v1/models`, and `GROK_REQUEST_COMPRESSION=0`. It does not set `XAI_API_KEY`. Extra arguments are forwarded to `grok`. Compression stays off in the client so a coding the proxy does not know is not sent. The proxy still accepts `zstd`, `gzip`, `deflate`, and `br` when a request uses them. See [Compressed bodies](#compressed-bodies).
+
+Unified grok (`grok --version` starts with `grok 2.` or contains `[unified]`) does not send subscription model calls to that URL. The script exits before starting grok unless `XAI_API_KEY` is already set. With the key set it also sets `GROK_AGENT_HOST_MODEL_ENDPOINT` to `<origin>/v1` and takes the model id from `GROK_AGENT_HOST_INITIAL_MODEL` or `GROK_DEFAULT_MODEL`. That path is API-key billing. The script does not print the key.
 
 Claude Code and Grok Build include the machine hostname and home-directory paths in the request. This build masks a hostname when it is under `internal_domains`. It masks a path only where a configured term or person token appears. A machine name and a home path can still reach upstream.
 
@@ -166,32 +170,107 @@ The upstream request is the redacted plaintext. `Content-Encoding` is removed an
 
 `Accept-Encoding` is not forwarded, and the HTTP client is built without transparent gzip, brotli, or zstd. A normal upstream reply is uncompressed, and placeholders in that plaintext are restored, including a streamed server-sent event. If a response still carries a `Content-Encoding` other than `identity` (including a coding this proxy knows how to decode, more than one coding, or a header that is not text), SymVeil returns 502 and does not forward the body. Compressed SSE and JSON are not decompressed on the way back: placeholders inside those bytes would stay placeholders. The closed failure is to drop the body. The audit line uses `"refusal":"compressed-response"`.
 
-## Grok Build
+## Claude Code
 
-Checked with Grok Build 1.0.52 (`grok`) and a local mock upstream that recorded every request and returned a streaming reply, including a `run_terminal_command` tool call. Testing was against that mock. It was not run against `https://api.x.ai`.
+A live Claude Code 2.1.333 run on a claude.ai login printed `ok` and exited 0. The smoke summary reported no `method=path=status` lines. That summary is not reliable on a host that does not set `NO_COLOR`: tracing writes `method` and `path` with color codes between the name and `=`, and the grep looks for the plain form. The launcher did export `ANTHROPIC_BASE_URL`. There is no `env -i`. The smoke now sets `NO_COLOR=1` for the proxy and strips those color codes before it counts. A kept `proxy.out` from the earlier run should be checked with `grep -a proxied`; a match means the call did go through and the summary missed it. If that file has no `proxied` line, the 2.1.333 subscription client answered without using the base URL, which the current docs still say it does. The smoke prints the variable names it handed to `claude` and says which case the new log shows.
 
-> **Session titles call xAI directly unless you reroute them.** Grok Build's session-title generation calls `https://cli-chat-proxy.grok.com` directly (observed with `grok-4.6` on `POST /v1/responses`). That request ignores the custom `base_url` and bypasses SymVeil, so the start of the prompt may reach xAI unredacted. With a stand-in key the call returned 401 and still left the machine.
->
-> No setting was found that disables this first title call. `features.title_refresh` and `GROK_TITLE_REFRESH` control a later refresh of an existing title. The docs and the 1.0.52 source (`models.session_summary`, env `GROK_SESSION_SUMMARY_MODEL`) select the model used for the title. Point that at the SymVeil custom model, as in the `config.toml` example. With `session_summary` set to that model, the mock recorded the title `POST /v1/responses` on the SymVeil base as `grok-4.7`, the secret in that body was already an `@@sv:…@@` placeholder, and grok made no request to `cli-chat-proxy.grok.com`.
+The docs' description of that path, which this host did not follow: with `ANTHROPIC_BASE_URL` set and no gateway credential, a saved claude.ai login stays the credential and model requests go to that base URL with `Authorization: Bearer` holding the OAuth token. `anthropic-beta` includes the OAuth capability the upstream requires; stripping it fails those requests with 401. `anthropic-version` is `2023-06-01`.
 
-`responses` and `chat_completions` follow `--openai-base`. `messages` follows `--anthropic-base`. `GET /v1/models` follows `--openai-base`. Origins have no trailing `/v1`. The check pointed the two flags at two different mocks so the routes stayed distinct. Grok 4.7 used the Responses API.
+On `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, and chat completions, free text is rewritten: system and `instructions` text, message text, tool and function descriptions, tool-call input strings, tool-result text, document or image source text, and schema `description`, `title`, and `$comment` strings. `thinking` (including `thinking.type` values such as `adaptive`, `enabled`, and `disabled`), `model`, roles, types, tool names and ids, schema property names, types, `enum`, and `required`, and config objects (`output_config`, `context_management`, `mcp_servers`, `tool_choice`, `cache_control`, `metadata`, and the other config fields) are forwarded unchanged. A string or number that is not one of those fields is still scanned, so a secret sitting beside the body does not go upstream. A placeholder in `tools[].name` is rejected by Anthropic (`tools.0.custom.name` must match `^[A-Za-z0-9_-]{1,128}$`).
+
+The docs assign these requests to that base URL: the main turn, a subagent turn (`x-claude-code-agent-id`), compaction (`x-claude-code-request-class: compaction`), and auxiliary calls such as session titles, classifiers, and summaries (`auxiliary`). Whether the 2.1.333 run sent the main turn there is not settled until the kept `proxy.out` is searched for `proxied` with color codes ignored. On a subscription login the background model is the main model. The Haiku background default applies when an Anthropic Console key is the credential, which this launcher unsets. `POST /v1/messages/count_tokens` uses the same base. If that path is absent, Claude Code estimates tokens locally. Gateway model discovery (`GET /v1/models`) is off unless `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` is set. The launcher unsets it, because this proxy would send `/v1/models` to the OpenAI upstream.
+
+The proxy copies those headers and the OAuth `anthropic-beta` value unchanged. It does not log them. Streaming responses with `Content-Type: text/event-stream` are read event by event and placeholders are restored.
+
+Traffic that does not follow `ANTHROPIC_BASE_URL`:
+
+| What | Where it goes | How the launcher stops it |
+| --- | --- | --- |
+| Auto-updates, release notes, PR status checks | Anthropic download and status hosts | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1`. `claude update` still works. `DISABLE_UPDATES=1` blocks that too |
+| Telemetry, including Statsig-style feature flags | `api.anthropic.com` and Datadog intake | the nonessential switch and `DISABLE_TELEMETRY=1`. Any non-empty value, including `0`, opts out |
+| Error reporting | Datadog browser intake, on by default for a direct Pro/Max/Ultra login | the nonessential switch and `DISABLE_ERROR_REPORTING=1` |
+| claude.ai MCP connectors | `mcp-proxy.anthropic.com` | `ENABLE_CLAUDEAI_MCP_SERVERS=false` and `--strict-mcp-config` |
+| Official plugin marketplace auto-install | the marketplace host | `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1`. The nonessential switch does not cover this |
+| Artifact publishing | claude.ai | `CLAUDE_CODE_DISABLE_ARTIFACT=1` |
+| Fast-mode availability check | `api.anthropic.com`, not the base URL | the nonessential switch |
+| WebFetch domain safety check | `api.anthropic.com` | not covered by the nonessential switch. Set `skipWebFetchPreflight: true` in settings, or `CLAUDE_CODE_DISABLE_WEB_FETCH=1` to remove the tool. The smoke run passes `--tools ""` |
+| WebSearch | the model call still posts to the base URL; Anthropic runs the search | the smoke run disables tools. A real session that allows WebSearch sends the prompt through the proxy and the search runs at Anthropic |
+| Other MCP servers you configure | that server's URL | `--strict-mcp-config` skips configured servers unless you pass `--mcp-config` |
+| OAuth refresh and sign-in | `platform.claude.com`, `claude.com`, `claude.ai` | not model traffic. The launcher does not intercept it |
+| Remote Control | disabled when the base URL is not `api.anthropic.com` | nothing to set |
+
+`scripts/claude-smoke.sh` is synthetic and local. Run it from a directory that is not a git checkout. It makes its own temp directory, records `claude --version`, and runs `claude -p` with an empty `--tools` list, `--disallowed-tools mcp__*`, `--permission-mode dontAsk`, `--permission-prompts none`, and `--max-turns 1`. It does not pass `--dangerously-skip-permissions` or `--bare` (`--bare` does not read the OAuth login). Stdin is `/dev/null`. The limit is 120 seconds (`CLAUDE_SMOKE_TIMEOUT`). `symveil-capture` sits in front of `https://api.anthropic.com`. A model call is HTTP 200 on `POST /v1/messages`. Zero `/v1/` requests exit with `claude did not use the proxy`. On failure it keeps filtered logs in `$XDG_STATE_HOME/symveil/claude-smoke-last/` (or `~/.local/state/symveil/claude-smoke-last/`), including `claude.version`, `claude.status`, and `claude.out`. `symveil-capture` is not built by this tree.
+
+```bash
+cd /tmp
+/path/to/symveil/scripts/claude-smoke.sh
+```
+
+`contrib/claude-smoke-notify.sh` appends `pass` or `fail exit=N` to `$XDG_STATE_HOME/symveil/claude-smoke.log`. `contrib/symveil-claude-smoke.path` starts that when the claude binary changes, and `contrib/symveil-claude-smoke.timer` starts it weekly. Both are user units. Nothing in CI enables them. Edit `PathChanged` to the path from `command -v claude`, substitute `@ROOT@` in the service file, then `systemctl --user enable --now` the path unit and the timer.
 
 ```bash
 ./target/release/symveil proxy --port 8787 \
-  --openai-base https://api.x.ai \
-  --anthropic-base https://api.x.ai
+  --anthropic-base https://api.anthropic.com
+scripts/symveil-claude
 ```
 
-`https://api.x.ai` is the origin for the real Responses API. The `messages` route was checked against the mock only.
+SymVeil redacts traffic that goes through the proxy. The agent can still read files and run tools on the machine.
 
-`~/.grok/config.toml` for the three backends that completed a turn through the proxy:
+## Grok Build
+
+The default path is the Grok subscription, not API billing. `grok login` stores a session. The client sends that session as `Authorization: Bearer` (the sampler's `prepare_bearer` refreshes it) plus `x-grok-*` headers. SymVeil copies those headers, and `Cookie` if the client sends one. It does not log, store, or print the values. A model `api_key` or `env_key` beats the session and selects API-key inference.
+
+Checked with Grok Build 1.0.52 (`grok`) and a local mock upstream that recorded every request and returned a streaming reply, including a `run_terminal_command` tool call. That check was against the mock. It was not a logged-in call to `https://cli-chat-proxy.grok.com`, and it was not run against `https://api.x.ai` except for the live `include` rejection noted below.
+
+Two public builds share the commit `945b2101f8a1` and must not be treated as one tree.
+
+| Build | `grok --version` | Where model calls go | Local HTTP proxy |
+| --- | --- | --- | --- |
+| Older grok-build snapshot `2bdd1d6` (2026-09-29), and the non-unified npm binary `grok 1.0.97 (945b2101f8a1)` | does not say `[unified]` | `GROK_CLI_CHAT_PROXY_BASE_URL`, default `https://cli-chat-proxy.grok.com/v1`. Session auth is `Authorization: Bearer` plus `x-grok-*`. API-key auth uses `GROK_XAI_API_BASE_URL`, default `https://api.x.ai/v1`. | Yes. Chat, the default title model, and `GET {base}/models` follow that base. `grok -p` posts `{base}/responses`. |
+| Unified CLI `2.0.6` | `grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]` | The agent-host daemon (`xai-grok-agent-host.cjs` under the embedded Node runtime) calls Cursor's servers at `https://api2.cursor.sh`. `--model-endpoint` / `GROK_AGENT_HOST_MODEL_ENDPOINT` is the HTTP base the daemon calls instead. | No, not on the subscription login. `GROK_CLI_CHAT_PROXY_BASE_URL` did not produce a local request. `GROK_AGENT_HOST_MODEL_ENDPOINT` did (`GET /v1/models`), then the process stopped: the stored login is not presented to a model endpoint. A key (`GROK_AGENT_HOST_MODEL_ENDPOINT_KEY` or `XAI_API_KEY` for the xAI gateway) or a key helper is required. `CURSOR_BACKEND_URL` can retarget the login-carrying backend only when it is `https`, and that transport is not this proxy's `/v1` JSON. |
+
+`--hosted-mcp-routing` is a daemon capability flag. It is not the model URL. `--admission` is not a flag. `local-admission` is a subcommand. Node's `--use-env-proxy` makes the daemon honor `HTTPS_PROXY`; that tunnels TLS to Cursor and does not give SymVeil the body.
+
+`-p` exists on the unified binary: one prompt, the reply on stdout, then exit. The smoke flags `--trust`, `--no-auto-update`, `--no-ask-user`, `--no-wait-for-background`, `--permission-mode`, `--max-turns`, and `--tools` are accepted. An unknown flag exits 2 and writes the error on stderr, so an empty `grok.err` is not an unknown flag.
+
+The unified check was `grok --help` and an unsigned-in run of the public `2.0.6` binary against a loopback listener. It was not a signed-in call. The older snapshot was read from source. A logged-in 1.0.52 binary was not re-checked here.
+
+`responses` and `chat_completions` follow `--openai-base`. `messages` follows `--anthropic-base`. `GET /v1/models` follows `--openai-base`. Origins have no trailing `/v1`. On the non-unified build the launch script sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/v1`, and grok appends `/responses` onto that base, so the proxy sees `/v1/responses` and joins it to `https://cli-chat-proxy.grok.com`.
+
+```bash
+./target/release/symveil proxy --port 8787 \
+  --openai-base https://cli-chat-proxy.grok.com
+scripts/symveil-grok -p "Explain this repo."
+```
+
+No `XAI_API_KEY`, and no `[model]` `base_url`, for that setup. `grok login` has to have been done already. SymVeil redacts the body and restores the reply. It does not sandbox the agent.
+
+Delete a leftover API-model pointer before this path. In `~/.grok/config.toml`, remove `session_summary = "symveil-grok"`, `default = "symveil-grok"`, and the `[model.symveil-grok]` table. Grok still starts that id (`--model-id symveil-grok`) when `session_summary` names it, including after the table is gone. Built-in models such as `grok-4.6` do not need a `[model]` table. `scripts/grok-smoke.sh` reads only those two keys and the `[model.*]` headers. It exits if either key names a model that is not defined there and is not a built-in `grok-*` id. It does not read `~/.grok/auth.json` or any other key.
+
+`include` on `POST /v1/responses`:
+
+| Entry | `cli-chat-proxy.grok.com` | `api.x.ai` |
+| --- | --- | --- |
+| `reasoning.encrypted_content` | forwarded | removed |
+| `output.encrypted_content` | forwarded | removed |
+| any other `include` entry | forwarded | forwarded |
+| a reasoning item's `encrypted_content` | forwarded | forwarded |
+| `stream_tool_calls` | forwarded | forwarded |
+
+The removal runs only when the configured upstream host is `api.x.ai`. A live call to `https://api.x.ai/v1/responses` returned `400 Argument not supported: "reasoning.encrypted_content" in "include" field`. `output.encrypted_content` is the same error shape. The subscription host accepts `reasoning.encrypted_content`, so that upstream is left unchanged. Message text is not rewritten except by redaction. Other hosts, including a loopback mock, are left unchanged.
+
+### API billing alternative
+
+`https://api.x.ai` bills the API. Use it only when you want that, and expect the `include` rows above.
+
+```bash
+./target/release/symveil proxy --port 8787 \
+  --openai-base https://api.x.ai
+```
 
 ```toml
 [models]
 default = "symveil-grok"
-# Reroute session-title generation through this model. Without it, grok calls
-# https://cli-chat-proxy.grok.com directly and the start of the prompt is not redacted.
-session_summary = "symveil-grok"
 
 [model.symveil-grok]
 model = "grok-4.7"
@@ -201,46 +280,38 @@ env_key = "XAI_API_KEY"
 api_backend = "responses"
 context_window = 128000
 supports_backend_search = false
-
-[model.symveil-chat]
-model = "grok-4.7-chat"
-base_url = "http://127.0.0.1:8787/v1"
-env_key = "XAI_API_KEY"
-api_backend = "chat_completions"
-context_window = 128000
-
-[model.symveil-messages]
-model = "messages-via-symveil"
-base_url = "http://127.0.0.1:8787/v1"
-env_key = "XAI_API_KEY"
-api_backend = "messages"
-context_window = 128000
-extra_headers = { "anthropic-version" = "2023-06-01" }
 ```
 
-```bash
-export XAI_API_KEY=...
-grok -p "Explain this repo." -m symveil-grok
-```
-
-Grok requires `XAI_API_KEY` for that model list and for API-key inference. The check used a stand-in key. The mock received `Authorization: Bearer` on all three backends, and `anthropic-version: 2023-06-01` on `messages`.
-
-`scripts/symveil-grok` is the launch path for this check. It points `GROK_CLI_CHAT_PROXY_BASE_URL` and `GROK_MODELS_LIST_URL` at the proxy and sets `GROK_REQUEST_COMPRESSION=0`. The custom `base_url` in `config.toml` is the other way to send the chat request through SymVeil. The script still refuses to start `grok` when `GET /health` fails.
-
-Two environment variables were checked on their own, without relying on the custom `base_url`:
+`env_key` selects API-key auth, which uses `https://api.x.ai/v1` unless `GROK_XAI_API_BASE_URL` or the model's `base_url` says otherwise. A custom `base_url` does not by itself move session titles. Titles follow the title model's own base. On a non-unified subscription path that base is `GROK_CLI_CHAT_PROXY_BASE_URL`. On this API model, set `session_summary` to the same model if the title should use its `base_url`. On the unified build the same API-key path is `GROK_AGENT_HOST_MODEL_ENDPOINT` plus `GROK_DEFAULT_MODEL`. `scripts/symveil-grok` sets the endpoint when `XAI_API_KEY` is already in the environment.
 
 ```bash
 export GROK_XAI_API_BASE_URL=http://127.0.0.1:8787/v1
 grok -p "Explain this repo." -m grok-4.7
 ```
 
-That sent `POST /v1/responses` for `grok-4.7` through SymVeil, and fetched `GET /v1/models` from the same base. `GROK_MODELS_BASE_URL=http://127.0.0.1:8787/v1` made `grok models` read `{base}/models` through SymVeil. The command listed the mock entries (`grok-4.7`, `mock-chat`) and the custom models from `config.toml`. The list body is the upstream JSON.
+That form was checked against a mock: `POST /v1/responses` for `grok-4.7` went through SymVeil, and `GET /v1/models` used the same base. `GROK_MODELS_BASE_URL=http://127.0.0.1:8787/v1` made `grok models` read `{base}/models` through SymVeil. The command listed the mock entries (`grok-4.7`, `mock-chat`) and the custom models from `config.toml`. The list body is the upstream JSON. The mock received `Authorization: Bearer`. The stand-in key was not printed. `messages` was checked against the mock only, with `anthropic-version: 2023-06-01`.
 
 On the recorded requests, the AWS example key, a `password = "…"` assignment, `db.payments.corp`, and `10.8.8.8` arrived as `@@sv:…@@` placeholders. After Grok ran the restored tool and read a file, the GitHub PAT in that file was a placeholder on the next request. The code identifier `aurora_rcc_enable_pll` was still in the body. This build masks secrets, addresses, and internal hostnames. The local audit log omits secret values and stores the original IP and hostname. It does not store the API key.
 
 Streamed text and tool-call arguments came back with the AWS key restored. Grok ran `run_terminal_command`, and the shell printed that key.
 
 Server-side tools (web search, code interpreter, and the other hosted Responses tools) were not part of the run: web search was disabled, and `supports_backend_search` was false. Those tools run on xAI when the real API is used.
+
+### Smoke
+
+`scripts/grok-smoke.sh` is synthetic and local. Run it from a directory that is not a git checkout. It makes its own temp directory, refuses to stay anywhere else, and does not point grok at a project. The default uses the existing `grok login` and unsets `XAI_API_KEY` for that process. `--api` is the billed path and requires `XAI_API_KEY` already in the environment. The script never prints the key or the login token.
+
+On a non-unified grok the subscription run puts `symveil-capture` between the proxy and `https://cli-chat-proxy.grok.com`, then checks that grok printed a reply, that a model call returned HTTP 200, and that the capture scan says both canary values are masked. A model call is `POST /v1/responses`, `POST /v1/chat/completions`, or `POST /v1/messages`. The older tree posts `{GROK_CLI_CHAT_PROXY_BASE_URL}/responses` for the built-in models and for the direct session-title client. The script records `grok --version`. If that output is the unified build, the subscription run stops before starting grok and says the session cannot be routed through this proxy. The closest option it names is `--api` with `XAI_API_KEY` and `GROK_DEFAULT_MODEL`. The script also passes `--trust`, `--permission-mode dontAsk`, `--no-auto-update`, `--no-ask-user`, `--max-turns 1`, and an empty `--tools` allowlist, and it does not pass `--yolo`. Any 4xx or 5xx exits non-zero. Zero requests at the proxy exits with `grok did not use the proxy`. `symveil-capture` is not built by this tree. Point `SYMVEIL_CAPTURE` at that binary, or put it on `PATH`. `--api` connects the proxy straight to `https://api.x.ai` so the `include` normalization sees that host, and it does not record bodies.
+
+Progress lines go to stderr, including the version line. `grok` is limited to 120 seconds (`GROK_SMOKE_TIMEOUT` overrides that), with stdin from `/dev/null`. On a failure the script prints method, path, and status only, and copies filtered logs to `$XDG_STATE_HOME/symveil/grok-smoke-last/` (or `~/.local/state/symveil/grok-smoke-last/`), mode `0700`. The copy includes `grok.version`, `grok.status` (the exit code, or `not-run`), and `grok.out` (grok's stdout). Lines that look like authorization, cookies, or the canary prefixes are dropped before the copy. The request line is the proxy's `proxied` event on stdout, `method=POST path=/v1/responses ... status=200`. The listening banner is on stderr. The script reads both. It sets `RUST_LOG=symveil=info,symveil_core=info`.
+
+```bash
+cd /tmp
+/path/to/symveil/scripts/grok-smoke.sh
+/path/to/symveil/scripts/grok-smoke.sh --api
+```
+
+`contrib/grok-smoke-notify.sh` appends `pass` or `fail exit=N` to `$XDG_STATE_HOME/symveil/grok-smoke.log` (or `~/.local/state/symveil/`) and calls `notify-send` on failure. The log line has no reply and no token. `contrib/symveil-grok-smoke.path` starts that when the grok binary changes, and `contrib/symveil-grok-smoke.timer` starts it weekly. The Claude units are `contrib/symveil-claude-smoke.path` and `contrib/symveil-claude-smoke.timer`, watching the claude binary and appending to `claude-smoke.log`. All of them are user units. Nothing in CI enables them. Edit `PathChanged` to the path from `command -v grok` or `command -v claude`, substitute `@ROOT@` in the service file, then `systemctl --user enable --now` the path unit and the timer.
 
 ## Configuration
 
@@ -327,6 +398,53 @@ A remote `http` or `https` image URL is not fetched and is not replaced. The URL
 
 An unknown `mode` fails at startup and names `block`, `pass`, and `scan`.
 
+## Keyword list mode
+
+A keyword file is a list you write yourself. It does not come from `symveil learn`. One term per line. A line that starts with `#` is a comment. `# ignore-case` makes the match case-insensitive; without it the term must match the characters as written. A term matches a whole word (`[A-Za-z0-9_]` on either side keeps it from matching). A phrase matches that phrase, including the spaces. When two terms overlap, the longer one is replaced. Builtin secret detectors still run, and personal-data detectors run when `[redact.pii]` turns them on. Replacement happens only in the free-text fields above. The placeholder is restored in free-text response fields, including a streamed reply. Thinking text, signatures, citations, reasoning summaries, encrypted content, and server-tool inputs are left as the upstream sent them, so a placeholder there stays visible and is what the client sends on the next turn. A keyword or vault term in a field that is not redacted (a tool name, an enum, `mcp_servers`, metadata, thinking text) is refused locally. The error names the field path and not the term.
+
+`learned = false` or `--no-learned` does not load `learned.toml`. Learned rules stay as they are when that switch is left off.
+
+```toml
+[redact]
+keywords = "/home/you/.symveil-rcsos/keywords.txt"
+keywords_ignore_case = false
+learned = false
+```
+
+```text
+# ignore-case
+zephyrmarker
+blue widget
+```
+
+```bash
+symveil check --repo /path/to/project --no-learned --keywords ~/.symveil-rcsos/keywords.txt
+symveil proxy --repo /path/to/project --no-learned --keywords ~/.symveil-rcsos/keywords.txt
+```
+
+`check` prints `keywords count=N` and `learned off`. It does not print the terms.
+
+With learned rules off, a request is logged as a high-redaction warning only when the redactions are more than 5% of its token estimate and the body has at least 40 tokens. The line counts keyword hits, vault entries, and other detector hits. It does not name the terms. With learned rules on, the warning also fires above 500 redactions, and it still points at `common_words`.
+
+## Keyword mode quickstart
+
+Write the keyword file yourself, one term per line, in a directory that is not the project and not this repository. Build the release binary, then start from the project directory:
+
+```bash
+cargo build --release --locked
+SYMVEIL_STATE="$HOME/.symveil-rcsos" scripts/symveil-up
+```
+
+`scripts/symveil-up` uses `SYMVEIL_STATE`, or one directory argument. It requires `target/release/symveil`. It runs `symveil check --no-learned --keywords "$SYMVEIL_STATE/keywords.txt"` and exits if that file is missing, empty, or learned rules are not off. It starts the proxy in the background on `127.0.0.1:8787` (`SYMVEIL_PORT` selects another port) with `--anthropic-base https://api.anthropic.com` and `--openai-base https://api.openai.com`, and appends the proxy log to `$SYMVEIL_STATE/proxy.log`. That log is the count lines (method, path, status, redactions), not request bodies. A proxied line looks like `INFO proxied method=POST path=/v1/messages redactions=64 binaries=0 streaming=true status=200 request_encoding="identity"`. After `GET /health` returns ok, it runs `scripts/symveil-claude --disallowed-tools "WebFetch,WebSearch"` in the current directory. When Claude exits, the proxy stops and one line prints the request count, the status counts, and the total redactions for this run only. The script refuses to run when the current directory is this repository or the state directory.
+
+Claude Code 2.1.333 server-side auto-mode review sends action verdicts in the response stream. Those verdicts are altered or dropped through the proxy, and auto mode then breaks. `scripts/symveil-up` sets `CLAUDE_CODE_AUTO_MODE_SERVER=0` when that variable is unset. Set it yourself if you want a different value; an explicit value, including empty, is left alone.
+
+```bash
+scripts/symveil-up "$HOME/.symveil-rcsos"
+```
+
+SymVeil redacts traffic that goes through the proxy. It does not sandbox the agent.
+
 ## Learning lists
 
 `symveil learn <path>` scans a local directory and helps you write `[redact.names]`, extra secret and symbol rules, and allow entries. The directory is often a checkout on a VPN mount or a LAN share. To the command it is only a filesystem path.
@@ -345,16 +463,19 @@ Secret values are masked in the terminal, inside the source line (`const KEY: &s
 
 `--report` does not prompt. It writes the full masked report to a file and prints a short summary on stdout: the candidate total, a count for each category that occurred, files scanned and skipped, the slowest files, and the report path. The default file is `learn-report.txt` next to `--out`, or `~/.config/symveil/learn-report.txt` when `--out` is omitted. `--report-file` chooses another path. That path must not be inside the scanned tree. The file is mode `0600`, and secret values in it stay masked unless `--reveal` is set. `--full` (also `--report-full`) prints that same full report on stdout. The report's stdout is locked once and written through a buffer, so a long listing is not a separate write for every line.
 
+`symveil learn --stats` scans and prints file and category counts, including `common_words`. It does not prompt, does not write `learned.toml` or a report, and does not print the words. Symbol, host, and domain decisions that are ordinary English, a tool name, a JSON Schema keyword, an agent field, or a token shorter than four letters are not written as rules. The proxy also skips those rules when it loads an older file, and `symveil check` reports them as `common_words`. A name you confirmed is still a term. A hostname with a distinctive label is still a host.
+
 A learned literal is wrapped in `\b` only on a side that is a word boundary in the source. A password glued to `-p` is not wrapped on that side, because `\b` would never match. Product codes such as `TDH-4471` and `FAN-ALPHA-2` are stored as prefix-and-tail patterns. A prefix of three letters or fewer (`TDH`, `FAN`) is not stored as a term, because a case-insensitive term with suffixes also matches `fan.git` and `TDH_API_KEY`. The full identifier (`TDH_FAN_MAX`, `tundrahorn_fan_init`) is stored as a literal instead. An internal hostname may contain underscores (`db_backup.fan_line.internal`). A line with a space is separate company or product terms, so `Exempla Tundrahorn` files both words and matches `Exemplas`, `Exem-pla`, and `tundrahorn_fan`. `person Ren Testdotter` stores a person. Two capitalised words of four letters or more are terms even if they were marked as a person. Common words, header words (`Author`, `Date`, `Subject`), and weekday or month tokens stay hidden until `[v]`. `[a]` on the other-identifiers group skips them and remembers the skip; `a redact` is the explicit choice. A skip writes no rule, and the next run does not ask again. Phone numbers, Swedish personnummer, and IPv6 are not listed: the proxy's built-in detectors cover them, and phone and personnummer apply only when `[redact.pii]` is on. The scan summary names skipped extensions and directories (`.pdf`, `.png`, `dist/`). `--include-skipped` reads printable runs from those files, except `.git`, and drops a host whose labels are not a legal hostname. Quit lists secrets that were shown and not decided. A rule that does not match its own source line is not written.
 
 The default output is `$XDG_CONFIG_HOME/symveil/learned.toml`, or `~/.config/symveil/learned.toml`. `--out` chooses another path, which must not be inside the scanned tree. The file is mode `0600`. It holds the strings you marked, including secrets, because the proxy has to match them and a later run has to know what you decided. Do not commit it.
 
-On startup the proxy merges that file when `[redact] learned` points at it, or `SYMVEIL_LEARNED` is set, or the default path exists. Names and people append to `[redact.names]`. Secret and symbol rows append to `[[redact.secrets]]`. Keep rows append to `redact.allow`. Allow entries are exact. A builtin secret is still masked if you kept it: allow does not exempt secrets. An email is still masked when `[redact.pii] email` is on. A missing default file is not an error. A path you set that is missing is an error.
+On startup the proxy merges that file when `[redact] learned` points at it, or `SYMVEIL_LEARNED` is set, or the default path exists. Names and people append to `[redact.names]`. Secret and symbol rows append to `[[redact.secrets]]`. Keep rows append to `redact.allow`. Allow entries are exact. A builtin secret is still masked if you kept it: allow does not exempt secrets. An email is still masked when `[redact.pii] email` is on. A missing default file is not an error. A path you set that is missing is an error. A request with more than 500 redactions, or more than 5% of its tokens once the body is long enough that one secret is not the whole request, is logged as a warning. The line names the path and the counts, and points at `symveil check`. It does not include the redacted text. With learned rules off, only the 5% test is used, and the line counts keyword hits, vault entries, and other detector hits instead of mentioning learned symbols.
 
 This is a mechanical pass over tokens, string literals, the builtin secret detectors (including base64), high-entropy tokens, addresses, hosts, and repeated capitalised words in comments. Common keywords are dropped. It will miss names you did not type and secrets that do not look like the builtin shapes. It will also flag words that are not sensitive. A clean report does not mean a later request is safe to send. The proxy only sees clients that use it. Learn does not sandbox anything.
 
 ```bash
 symveil learn /path/to/tree
+symveil learn /path/to/tree --stats
 symveil learn /path/to/tree --report
 symveil learn /path/to/tree --report --full
 symveil learn /path/to/tree --quiet --report --report-file /tmp/learn-report.txt
@@ -377,7 +498,7 @@ Point the proxy at a non-default file with `learned = "learned.toml"` under `[re
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-shellcheck -s sh -x scripts/symveil-claude scripts/symveil-grok scripts/symveil-common.sh
+shellcheck -s sh -x scripts/symveil-claude scripts/symveil-grok scripts/symveil-common.sh scripts/grok-smoke.sh scripts/claude-smoke.sh contrib/grok-smoke-notify.sh contrib/claude-smoke-notify.sh
 make leak-test
 make leak-streak
 ```

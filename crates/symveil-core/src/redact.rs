@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde_json::Value;
 use symveil_detect::aws::boundary_parts;
 
 use crate::binary::{self, BinaryNote};
 use crate::category::Category;
 use crate::config::{Action, BinaryMode, Mode, RedactSection};
-use crate::masker::{Boundary, Candidate, Masker};
+use crate::masker::{Boundary, Candidate, Masker, PRI_SECRET};
 use crate::names::NameMasker;
 use crate::paths::PathMasker;
 use crate::pii::PiiMasker;
@@ -34,6 +34,316 @@ struct Span {
     action: Action,
 }
 
+/// Where a JSON value sits in an Anthropic or OpenAI request.
+///
+/// An API body redacts an allowlist of free-text locations. Every other field
+/// is forwarded untouched. A JSON value that is not an API body is a fragment:
+/// its strings are still scanned, which is what the labeled-password tests use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Node {
+    /// Top-level chat, messages, or responses body.
+    Request,
+    /// JSON that is not an API request. Every string is scanned.
+    Fragment,
+    /// Free text.
+    Text,
+    /// Do not rewrite this string. Children of an object are not walked.
+    Opaque,
+    /// `cache_control`. The subtree stays.
+    Frozen,
+    /// `tools` array.
+    Tools,
+    /// One tool definition, including a nested `custom` object.
+    Tool,
+    /// OpenAI `function` object: name stays, arguments and description do not.
+    FunctionSpec,
+    /// `messages` array.
+    Messages,
+    /// Responses `input` array.
+    RequestItems,
+    /// One message or input item, refined by its `type`.
+    RequestItem,
+    /// Chat message after refinement.
+    Message,
+    /// `content` array.
+    ContentBlocks,
+    /// One content block, refined by its `type`.
+    Content,
+    /// `type: text`, `input_text`, or `output_text`.
+    TextBlock,
+    /// `type: document`.
+    Document,
+    /// `source` on a document or an image. Text, data, and url are scanned.
+    DocumentSource,
+    /// Anthropic `tool_use`.
+    ToolUse,
+    /// Anthropic `tool_result`.
+    ToolResult,
+    /// `tool_use.input` or a tool-result object. String values are redacted.
+    ToolInput,
+    /// OpenAI `tool_calls` array.
+    ToolCalls,
+    /// One `tool_calls` item.
+    ToolCall,
+    /// Responses `function_call`.
+    FunctionCall,
+    /// Responses `function_call_output`.
+    FunctionCallOutput,
+    /// JSON Schema object (`input_schema` or `parameters`).
+    Schema,
+    /// `properties` map. Keys are property names and are not rewritten.
+    SchemaProps,
+    /// `enum` or `required`. The strings are property names or enum tokens.
+    SchemaEnum,
+}
+
+fn keeps_string(kind: Node) -> bool {
+    !matches!(kind, Node::Text | Node::Fragment | Node::ToolInput)
+}
+
+fn learned_symbol_rule(rule: Option<&str>) -> bool {
+    rule.is_some_and(|rule| rule.starts_with("learned-symbol-"))
+}
+
+fn join_path(parent: &str, piece: &str) -> String {
+    if parent.is_empty() {
+        piece.to_string()
+    } else {
+        format!("{parent}.{piece}")
+    }
+}
+
+fn element_node(kind: Node) -> Node {
+    match kind {
+        Node::Tools => Node::Tool,
+        Node::Messages | Node::RequestItems => Node::RequestItem,
+        Node::ContentBlocks => Node::Content,
+        Node::ToolCalls => Node::ToolCall,
+        Node::SchemaEnum => Node::Opaque,
+        Node::Schema => Node::Schema,
+        Node::ToolInput | Node::Text | Node::Fragment => Node::Text,
+        _ => Node::Opaque,
+    }
+}
+
+fn refine(kind: Node, map: &serde_json::Map<String, Value>) -> Node {
+    let Some(ty) = map.get("type").and_then(Value::as_str) else {
+        return kind;
+    };
+    match kind {
+        Node::RequestItem | Node::Message | Node::Content => match ty {
+            "function_call" => Node::FunctionCall,
+            "function_call_output" => Node::FunctionCallOutput,
+            "tool_use" => Node::ToolUse,
+            "tool_result" => Node::ToolResult,
+            "message" => Node::Message,
+            "document" => Node::Document,
+            "text" | "input_text" | "output_text" => Node::TextBlock,
+            "thinking" | "redacted_thinking" => Node::Opaque,
+            _ => kind,
+        },
+        _ => kind,
+    }
+}
+
+/// Top-level fields the upstream parses as protocol or config, not prose.
+fn request_config_key(key: &str) -> bool {
+    matches!(
+        key,
+        "model"
+            | "service_tier"
+            | "tool_choice"
+            | "user"
+            | "reasoning_effort"
+            | "verbosity"
+            | "truncation"
+            | "prompt_cache_key"
+            | "safety_identifier"
+            | "previous_response_id"
+            | "prompt_cache_retention"
+            | "conversation"
+    )
+}
+
+fn is_api_body(map: &serde_json::Map<String, Value>) -> bool {
+    const KEYS: &[&str] = &[
+        "messages",
+        "system",
+        "tools",
+        "input",
+        "tool_choice",
+        "thinking",
+        "output_config",
+        "max_tokens",
+        "max_output_tokens",
+        "context_management",
+        "mcp_servers",
+    ];
+    KEYS.iter().any(|key| map.contains_key(*key))
+}
+
+fn text_or_blocks(value: &Value) -> Node {
+    if value.is_array() {
+        Node::ContentBlocks
+    } else if value.is_string() {
+        Node::Text
+    } else if value.is_object() {
+        Node::ToolInput
+    } else {
+        Node::Opaque
+    }
+}
+
+fn child_node(parent: Node, key: &str, value: &Value) -> Node {
+    if key == "cache_control" {
+        return Node::Frozen;
+    }
+    match parent {
+        Node::Fragment => Node::Text,
+        Node::Request => match key {
+            "system" | "instructions" => text_or_blocks(value),
+            "messages" => Node::Messages,
+            "input" => {
+                if value.is_string() {
+                    Node::Text
+                } else if value.is_array() {
+                    Node::RequestItems
+                } else {
+                    Node::Opaque
+                }
+            }
+            "tools" => Node::Tools,
+            // Named protocol and config fields stay. Any other string or
+            // number is still scanned, so a secret parked beside the body
+            // (the leak harness echo field, a personnummer stored as a
+            // number) does not go upstream. Objects and arrays that are not
+            // in the allowlist stay whole: thinking, metadata, output_config.
+            _ if request_config_key(key) => Node::Opaque,
+            _ if value.is_string() || value.is_number() => Node::Text,
+            _ => Node::Opaque,
+        },
+        Node::Message | Node::RequestItem => match key {
+            "tool_calls" => Node::ToolCalls,
+            "content" => text_or_blocks(value),
+            _ => Node::Opaque,
+        },
+        Node::Content => match key {
+            "text" => Node::Text,
+            "content" => text_or_blocks(value),
+            "source" => Node::DocumentSource,
+            _ => Node::Opaque,
+        },
+        Node::TextBlock => match key {
+            "text" => Node::Text,
+            _ => Node::Opaque,
+        },
+        Node::Document => match key {
+            "source" => Node::DocumentSource,
+            _ => Node::Opaque,
+        },
+        Node::DocumentSource => match key {
+            "data" | "text" | "url" => {
+                if value.is_string() {
+                    Node::Text
+                } else {
+                    Node::Opaque
+                }
+            }
+            "content" => text_or_blocks(value),
+            _ => Node::Opaque,
+        },
+        Node::Tool => match key {
+            "description" => Node::Text,
+            "input_schema" | "parameters" => Node::Schema,
+            "function" => Node::FunctionSpec,
+            "custom" => {
+                if value.is_object() {
+                    Node::Tool
+                } else {
+                    Node::Text
+                }
+            }
+            _ => Node::Opaque,
+        },
+        Node::FunctionSpec => match key {
+            "description" | "arguments" => Node::Text,
+            "parameters" => Node::Schema,
+            _ => Node::Opaque,
+        },
+        Node::ToolUse => match key {
+            "input" => {
+                if value.is_string() {
+                    Node::Text
+                } else {
+                    Node::ToolInput
+                }
+            }
+            _ => Node::Opaque,
+        },
+        Node::ToolResult => match key {
+            "content" => text_or_blocks(value),
+            _ => Node::Opaque,
+        },
+        Node::ToolCall => match key {
+            "function" => Node::FunctionSpec,
+            _ => Node::Opaque,
+        },
+        Node::FunctionCall => match key {
+            "arguments" => Node::Text,
+            _ => Node::Opaque,
+        },
+        Node::FunctionCallOutput => match key {
+            "output" => text_or_blocks(value),
+            _ => Node::Opaque,
+        },
+        Node::ToolInput => {
+            if value.is_string() {
+                Node::Text
+            } else {
+                Node::ToolInput
+            }
+        }
+        Node::Schema => schema_child(key, value),
+        Node::SchemaProps => Node::Schema,
+        Node::Text => Node::Text,
+        Node::Opaque | Node::Frozen | Node::SchemaEnum => Node::Opaque,
+        Node::Tools
+        | Node::Messages
+        | Node::RequestItems
+        | Node::ContentBlocks
+        | Node::ToolCalls => Node::Opaque,
+    }
+}
+
+fn schema_child(key: &str, value: &Value) -> Node {
+    match key {
+        "type" | "format" | "$ref" | "$id" | "$schema" | "pattern" | "contentMediaType"
+        | "contentEncoding" | "const" => Node::Opaque,
+        "description" | "title" | "$comment" => Node::Text,
+        "enum" | "required" => Node::SchemaEnum,
+        "properties" | "patternProperties" | "$defs" | "definitions" => Node::SchemaProps,
+        "items"
+        | "additionalProperties"
+        | "unevaluatedProperties"
+        | "unevaluatedItems"
+        | "not"
+        | "if"
+        | "then"
+        | "else"
+        | "contains"
+        | "propertyNames"
+        | "prefixItems" => Node::Schema,
+        "oneOf" | "anyOf" | "allOf" => Node::Schema,
+        _ => {
+            if value.is_string() {
+                Node::Opaque
+            } else {
+                Node::Schema
+            }
+        }
+    }
+}
+
 pub struct Engine {
     vault: Vault,
     maskers: Vec<Box<dyn Masker>>,
@@ -44,6 +354,9 @@ pub struct Engine {
     category_actions: HashMap<Category, Action>,
     binary_mode: BinaryMode,
     binary_notes: Vec<BinaryNote>,
+    /// Field paths where a keyword or vault term sits in a value that is not
+    /// redacted. The request is refused instead of forwarded.
+    concealed_paths: Vec<String>,
 }
 
 impl Engine {
@@ -83,6 +396,12 @@ impl Engine {
         if redact.names.enabled() {
             maskers.push(Box::new(NameMasker::compile(&redact.names)?));
         }
+        if !redact.keyword_terms.is_empty() {
+            maskers.push(Box::new(crate::keywords::KeywordMasker::new(
+                &redact.keyword_terms,
+                redact.keywords_ignore_case,
+            )));
+        }
         maskers.extend(extra);
         Ok(Self {
             vault,
@@ -94,6 +413,7 @@ impl Engine {
             category_actions,
             binary_mode: BinaryMode::Block,
             binary_notes: Vec::new(),
+            concealed_paths: Vec::new(),
         })
     }
 
@@ -109,6 +429,11 @@ impl Engine {
 
     pub fn placeholder(&self, original: &str) -> Option<&str> {
         self.vault.placeholder(original)
+    }
+
+    /// Entries stored in the vault. The count does not include the values.
+    pub fn vault_entries(&self) -> usize {
+        self.vault.len()
     }
 
     pub fn save_if_dirty(&mut self) -> Result<()> {
@@ -137,6 +462,7 @@ impl Engine {
 
     pub fn redact_bytes(&mut self, body: &[u8]) -> Result<(Vec<u8>, Vec<Hit>)> {
         self.binary_notes.clear();
+        self.concealed_paths.clear();
         if body.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -151,7 +477,18 @@ impl Engine {
                 }
             }
             let mut hits = Vec::new();
-            self.redact_value(&mut value, &mut hits)?;
+            let root = match &value {
+                Value::Object(map) if is_api_body(map) => Node::Request,
+                _ => Node::Fragment,
+            };
+            self.redact_value(&mut value, &mut hits, root, "")?;
+            if !self.concealed_paths.is_empty() {
+                let paths = self.concealed_paths.join(", ");
+                bail!(
+                    "refused: {} non-text field(s) contain a configured term ({paths})",
+                    self.concealed_paths.len()
+                );
+            }
             let out = serde_json::to_vec(&value)?;
             return Ok((out, hits));
         }
@@ -172,7 +509,20 @@ impl Engine {
         stream::restore_all(body, &self.vault.restore_map(), json_escape)
     }
 
-    fn redact_value(&mut self, value: &mut Value, hits: &mut Vec<Hit>) -> Result<()> {
+    /// How a JSON node is treated.
+    ///
+    /// Tool names, ids, roles, schema keywords, and `cache_control` /
+    /// `metadata` are identifiers the upstream parses. A placeholder such as
+    /// `@@sv:0123abcd@@` is rejected (`tools.0.custom.name` must match
+    /// `^[A-Za-z0-9_-]{1,128}$`). Free text — message text, tool descriptions,
+    /// and tool-call inputs — is still redacted.
+    fn redact_value(
+        &mut self,
+        value: &mut Value,
+        hits: &mut Vec<Hit>,
+        kind: Node,
+        path: &str,
+    ) -> Result<()> {
         if value.is_object() {
             let decision = self.decide_binary(value.as_object().expect("object"));
             match decision {
@@ -189,8 +539,12 @@ impl Engine {
                 }
             }
         }
+        if matches!(kind, Node::Frozen | Node::Opaque) {
+            self.collect_sealed(value, path);
+            return Ok(());
+        }
         let number_text = match &*value {
-            Value::Number(number) => Some(number.to_string()),
+            Value::Number(number) if !keeps_string(kind) => Some(number.to_string()),
             _ => None,
         };
         if let Some(text) = number_text {
@@ -203,22 +557,92 @@ impl Engine {
         }
         match value {
             Value::String(text) => {
+                if keeps_string(kind) {
+                    self.note_sealed_string(text, path);
+                    return Ok(());
+                }
                 let (redacted, found) = self.redact_str(text)?;
                 *text = redacted;
                 hits.extend(found);
             }
             Value::Array(items) => {
-                for item in &mut *items {
-                    self.redact_value(item, hits)?;
+                let child = element_node(kind);
+                for (index, item) in items.iter_mut().enumerate() {
+                    let child_path = join_path(path, &index.to_string());
+                    self.redact_value(item, hits, child, &child_path)?;
                 }
-                self.seal_array(items, hits)?;
+                if !matches!(kind, Node::SchemaEnum | Node::Opaque | Node::Frozen) {
+                    self.seal_array(items, hits)?;
+                }
             }
             Value::Object(map) => {
-                self.redact_object(map, hits)?;
+                self.redact_object(map, hits, kind, path)?;
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
         Ok(())
+    }
+
+    /// A keyword, or a vault term that is not a codename, in a field the
+    /// walker does not redact. Codenames stay out of this check so a name
+    /// term equal to a tool name still redacts prose and leaves the tool
+    /// name in place.
+    fn sealed_leak(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.plan(text).iter().any(|span| {
+            if span.rule.as_deref() == Some("keyword") {
+                return true;
+            }
+            let matched = &text[span.start..span.end];
+            // Learned symbols that equal protocol tokens are still skipped in
+            // structural fields. The protocol-token test covers that. A
+            // keyword or any other vault term is refused.
+            if learned_symbol_rule(span.rule.as_deref())
+                || learned_symbol_rule(self.vault.rule_of(matched))
+            {
+                return false;
+            }
+            match self.vault.category_of(matched) {
+                Some(Category::Codename) | None => false,
+                Some(_) => true,
+            }
+        })
+    }
+
+    fn note_sealed_string(&mut self, text: &str, path: &str) {
+        if self.sealed_leak(text) {
+            self.push_concealed(if path.is_empty() { "request" } else { path });
+        }
+    }
+
+    fn push_concealed(&mut self, path: &str) {
+        if !self.concealed_paths.iter().any(|item| item == path) {
+            self.concealed_paths.push(path.to_string());
+        }
+    }
+
+    fn collect_sealed(&mut self, value: &Value, path: &str) {
+        match value {
+            Value::String(text) => self.note_sealed_string(text, path),
+            Value::Number(number) => self.note_sealed_string(&number.to_string(), path),
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    let child = join_path(path, &index.to_string());
+                    self.collect_sealed(item, &child);
+                }
+            }
+            Value::Object(map) => self.collect_sealed_map(map, path),
+            Value::Null | Value::Bool(_) => {}
+        }
+    }
+
+    fn collect_sealed_map(&mut self, map: &serde_json::Map<String, Value>, path: &str) {
+        for (key, child) in map {
+            let child_path = join_path(path, key);
+            self.collect_sealed(child, &child_path);
+        }
     }
 
     fn decide_binary(&self, object: &serde_json::Map<String, Value>) -> binary::Decision {
@@ -257,33 +681,90 @@ impl Engine {
         })
     }
 
+    /// Scan a JSON object key.
+    ///
+    /// Learned name terms and vault literals never rename a key. A key is
+    /// masked only when a builtin secret rule matches the whole key, such as
+    /// an AWS access key id used as the field name. A secret inside a longer
+    /// key stays, because replacing a prefix would drop the field. String
+    /// values are still scanned in full.
+    fn redact_key(&mut self, key: &str) -> Result<(String, Vec<Hit>)> {
+        let Some(found) = crate::secrets::builtin_whole_key(key) else {
+            return Ok((key.to_string(), Vec::new()));
+        };
+        let action = self.resolve(Category::Secret, Some(found.rule.as_str()));
+        let span = Span {
+            start: 0,
+            end: key.len(),
+            priority: PRI_SECRET,
+            category: Category::Secret,
+            rule: Some(found.rule),
+            action,
+        };
+        if action == Action::Block {
+            return Ok((key.to_string(), vec![hit_from_span(key, &span)]));
+        }
+        self.apply(key, &[span])
+    }
+
     /// Object keys are scanned, and a string value is also tried in its key's
     /// assignment context so `"password": "…"` matches the same rule as text.
+    ///
+    /// A learned term or a vault literal must not rename the key. xAI treats
+    /// an input item with no `type` as a message and then requires `role` and
+    /// `content`. Renaming any of those fields, or any other field, makes the
+    /// body fail to deserialize. A builtin secret that is the entire key is
+    /// still masked.
     fn redact_object(
         &mut self,
         map: &mut serde_json::Map<String, Value>,
         hits: &mut Vec<Hit>,
+        kind: Node,
+        path: &str,
     ) -> Result<()> {
+        let kind = refine(kind, map);
+        if matches!(kind, Node::Frozen | Node::Opaque) {
+            self.collect_sealed_map(map, path);
+            return Ok(());
+        }
+        let keep_keys = matches!(kind, Node::SchemaProps);
+        let seal = matches!(kind, Node::Text | Node::ToolInput);
         let keys: Vec<String> = map.keys().cloned().collect();
         let mut rebuilt = Vec::with_capacity(keys.len());
         for key in keys {
             let mut child = map.remove(&key).expect("key present");
-            let (redacted_key, key_hits) = self.redact_str(&key)?;
+            let child_kind = child_node(kind, &key, &child);
+            let child_path = join_path(path, &key);
+            let (redacted_key, key_hits) = if keep_keys {
+                (key.clone(), Vec::new())
+            } else {
+                self.redact_key(&key)?
+            };
             hits.extend(key_hits);
+            if matches!(child_kind, Node::Frozen) {
+                self.collect_sealed(&child, &child_path);
+                rebuilt.push((redacted_key, child));
+                continue;
+            }
             if let Value::String(text) = &child {
-                if let Some(hit) = self.labeled_value_hit(&key, text)? {
+                if keeps_string(child_kind) {
+                    // Protocol tokens and schema identifiers stay byte for byte.
+                    self.note_sealed_string(text, &child_path);
+                } else if let Some(hit) = self.labeled_value_hit(&key, text)? {
                     let placeholder = hit.placeholder.clone();
                     hits.push(hit);
                     child = Value::String(placeholder);
                 } else {
-                    self.redact_value(&mut child, hits)?;
+                    self.redact_value(&mut child, hits, child_kind, &child_path)?;
                 }
             } else {
-                self.redact_value(&mut child, hits)?;
+                self.redact_value(&mut child, hits, child_kind, &child_path)?;
             }
             rebuilt.push((redacted_key, child));
         }
-        self.seal_object_values(&mut rebuilt, hits)?;
+        if seal {
+            self.seal_object_values(&mut rebuilt, hits)?;
+        }
         map.clear();
         for (key, child) in rebuilt {
             map.insert(key, child);
@@ -948,6 +1429,813 @@ mod tests {
         );
     }
 
+    /// Grok Build's session-title call and a later chat turn. Learned terms
+    /// for the Responses field names must not rename keys or the values xAI
+    /// matches on. A secret inside a string value is still masked.
+    #[test]
+    fn responses_fields_survive_schema_words_learned_as_name_terms() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            names: NamesSection {
+                terms: schema_words(),
+                ..NamesSection::default()
+            },
+            ..RedactSection::default()
+        });
+        let title = serde_json::json!({
+            "model": "grok-4.7",
+            "store": false,
+            "temperature": 1,
+            "max_output_tokens": 100,
+            "stream": true,
+            "prompt_cache_key": "synthetic-conv",
+            "stream_tool_calls": true,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "system",
+                    "content": "Generate a short session title."
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": "<user_query>\nSummarize the widget.\n</user_query> key AKIAIOSFODNN7EXAMPLE"
+                }
+            ],
+            "tools": [{
+                "type": "function",
+                "name": "session_title",
+                "description": "Generate the session title",
+                "parameters": {
+                    "type": "object",
+                    "required": ["session_title"],
+                    "properties": {
+                        "session_title": {"type": "string", "description": "A short title"}
+                    },
+                    "additionalProperties": false
+                }
+            }],
+            "tool_choice": {"type": "function", "name": "session_title"}
+        });
+        let chat = serde_json::json!({
+            "model": "grok-4.7",
+            "input": [
+                {"type": "message", "role": "system", "content": "You are a coding agent."},
+                {
+                    "type": "message",
+                    "role": "user",
+                    "phase": "final_answer",
+                    "content": [
+                        {"type": "input_text", "text": "Look at the widget. key AKIAIOSFODNN7EXAMPLE"},
+                        {"type": "input_text", "text": "second part"}
+                    ]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "r_synthetic",
+                    "summary": [{"type": "summary_text", "text": "think"}],
+                    "content": [{"type": "reasoning_text", "text": "raw thought"}],
+                    "encrypted_content": "enc-synthetic"
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hi"}]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_synthetic",
+                    "name": "run_terminal_command",
+                    "arguments": "{\"cmd\":\"echo hi\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_synthetic",
+                    "output": "hi"
+                },
+                {"role": "user", "content": "plain question"}
+            ],
+            "tools": [{
+                "type": "function",
+                "name": "run_terminal_command",
+                "description": "Run a command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": {"type": "string"}
+                    }
+                }
+            }]
+        });
+        for (label, body) in [("title", title), ("chat", chat)] {
+            let raw = serde_json::to_vec(&body).unwrap();
+            let (out, _) = engine.redact_bytes(&raw).unwrap();
+            let value: Value = serde_json::from_slice(&out).unwrap();
+            let rendered = String::from_utf8(out).unwrap();
+            assert!(
+                !rendered.contains("AKIAIOSFODNN7EXAMPLE"),
+                "{label}: {rendered}"
+            );
+            let items = value["input"].as_array().unwrap();
+            let first = items[0].as_object().unwrap();
+            assert_eq!(
+                first.get("type").and_then(Value::as_str),
+                Some("message"),
+                "{label}"
+            );
+            assert_eq!(
+                first.get("role").and_then(Value::as_str),
+                Some("system"),
+                "{label}"
+            );
+            assert!(first.contains_key("content"), "{label}");
+            assert_fields_except_secrets(&body, &value);
+        }
+        let bare = br#"{"content":"hello only"}"#;
+        let (out, _) = engine.redact_bytes(bare).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert!(value.get("type").is_none(), "{value}");
+        assert!(value.get("role").is_none(), "{value}");
+        assert!(value.get("content").is_some());
+    }
+
+    /// A learned term equal to a tool name, a term that is only a prefix of a
+    /// tool name, and a term equal to a schema property. Names, ids, roles,
+    /// enum tokens, and property names stay. Descriptions and tool inputs
+    /// are still redacted. Placeholders stay out of charset-constrained fields.
+    #[test]
+    fn tool_names_and_schema_tokens_are_not_rewritten() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            names: NamesSection {
+                terms: vec!["Bash".into(), "mcp".into(), "command".into()],
+                ..NamesSection::default()
+            },
+            ..RedactSection::default()
+        });
+        let anthropic = serde_json::json!({
+            "model": "claude-test",
+            "system": "You use Bash carefully",
+            "metadata": {"user_id": "Bash"},
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "use Bash marker AKIAIOSFODNN7EXAMPLE"},
+                    {"type": "tool_result", "tool_use_id": "toolu_bash", "content": "saw Bash"}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": {
+                        "command": "echo Bash",
+                        "note": "Bash please"
+                    }}
+                ]}
+            ],
+            "tools": [
+                {
+                    "name": "Bash",
+                    "description": "Bash for the tree",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "command": {
+                                "type": "string",
+                                "description": "Bash command",
+                                "enum": ["Bash", "Read"]
+                            }
+                        },
+                        "required": ["command"]
+                    }
+                },
+                {
+                    "name": "mcp__x__y",
+                    "description": "mcp bridge",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"mcp": {"type": "string", "description": "mcp slot"}},
+                        "required": ["mcp"]
+                    }
+                },
+                {
+                    "type": "custom",
+                    "name": "Read",
+                    "description": "Read a file",
+                    "custom": {"name": "Read", "description": "nested Read"},
+                    "input_schema": {"type": "object", "properties": {}}
+                }
+            ],
+            "tool_choice": {"type": "tool", "name": "Bash", "cache_control": {"type": "ephemeral"}}
+        });
+        let chat = serde_json::json!({
+            "model": "gpt-test",
+            "messages": [
+                {"role": "user", "content": "use Bash"},
+                {"role": "assistant", "tool_calls": [{
+                    "id": "call_bash",
+                    "type": "function",
+                    "function": {"name": "Bash", "arguments": "{\"cmd\":\"run Bash\"}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_bash", "content": "Bash said AKIAIOSFODNN7EXAMPLE"}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "Bash",
+                    "description": "Bash runner",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"cmd": {"type": "string", "description": "the Bash cmd"}},
+                        "required": ["cmd"]
+                    }
+                }
+            }],
+            "tool_choice": {"type": "function", "function": {"name": "mcp__x__y"}}
+        });
+        let responses = serde_json::json!({
+            "model": "grok-test",
+            "input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "use Bash"}
+                ]},
+                {"type": "function_call", "call_id": "call_bash", "name": "mcp__x__y", "arguments": "{\"cmd\":\"run Bash\"}"},
+                {"type": "function_call_output", "call_id": "call_bash", "output": "done Bash"}
+            ],
+            "tools": [{
+                "type": "function",
+                "name": "Bash",
+                "description": "Bash runner",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"]
+                }
+            }]
+        });
+        let raw = serde_json::to_vec(&anthropic).unwrap();
+        let (out, _) = engine.redact_bytes(&raw).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains("AKIA"), "{rendered}");
+        assert_eq!(value["model"], "claude-test");
+        assert_eq!(value["metadata"]["user_id"], "Bash");
+        assert_eq!(value["messages"][0]["role"], "user");
+        assert_eq!(value["messages"][0]["content"][0]["type"], "text");
+        let text = value["messages"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("Bash"), "{text}");
+        assert!(!text.contains("AKIA"), "{text}");
+        assert_eq!(
+            value["messages"][0]["content"][1]["tool_use_id"],
+            "toolu_bash"
+        );
+        let saw = value["messages"][0]["content"][1]["content"]
+            .as_str()
+            .unwrap();
+        assert!(!saw.contains("Bash"), "{saw}");
+        let call = &value["messages"][1]["content"][0];
+        assert_eq!(call["type"], "tool_use");
+        assert_eq!(call["id"], "toolu_bash");
+        assert_eq!(call["name"], "Bash");
+        assert!(tool_token_ok(call["name"].as_str().unwrap()));
+        let echo = call["input"]["command"].as_str().unwrap();
+        assert!(!echo.contains("Bash"), "{echo}");
+        let note = call["input"]["note"].as_str().unwrap();
+        assert!(!note.contains("Bash"), "{note}");
+        assert_eq!(value["tools"][0]["name"], "Bash");
+        assert!(tool_token_ok(value["tools"][0]["name"].as_str().unwrap()));
+        let description = value["tools"][0]["description"].as_str().unwrap();
+        assert!(!description.contains("Bash"), "{description}");
+        assert_eq!(value["tools"][0]["input_schema"]["type"], "object");
+        assert!(value["tools"][0]["input_schema"]["properties"]
+            .get("command")
+            .is_some());
+        assert_eq!(
+            value["tools"][0]["input_schema"]["properties"]["command"]["enum"][0],
+            "Bash"
+        );
+        assert_eq!(value["tools"][0]["input_schema"]["required"][0], "command");
+        let prop = value["tools"][0]["input_schema"]["properties"]["command"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(!prop.contains("Bash"), "{prop}");
+        assert!(!prop.contains("command"), "{prop}");
+        assert_eq!(value["tools"][1]["name"], "mcp__x__y");
+        assert!(tool_token_ok(value["tools"][1]["name"].as_str().unwrap()));
+        let bridge = value["tools"][1]["description"].as_str().unwrap();
+        assert!(!bridge.contains("mcp"), "{bridge}");
+        assert_eq!(value["tools"][1]["input_schema"]["required"][0], "mcp");
+        assert!(value["tools"][1]["input_schema"]["properties"]
+            .get("mcp")
+            .is_some());
+        assert_eq!(value["tools"][2]["name"], "Read");
+        assert_eq!(value["tools"][2]["type"], "custom");
+        assert_eq!(value["tools"][2]["custom"]["name"], "Read");
+        assert_eq!(value["tool_choice"]["name"], "Bash");
+        assert_eq!(value["tool_choice"]["cache_control"]["type"], "ephemeral");
+        assert!(!rendered.contains("\"name\":\"@@sv:"), "{rendered}");
+        assert!(!rendered.contains("\"tool_use_id\":\"@@sv:"), "{rendered}");
+
+        let system = value["system"].as_str().unwrap();
+        assert!(!system.contains("Bash"), "{system}");
+
+        for (label, body) in [("chat", chat), ("responses", responses)] {
+            let raw = serde_json::to_vec(&body).unwrap();
+            let (out, _) = engine.redact_bytes(&raw).unwrap();
+            let value: Value = serde_json::from_slice(&out).unwrap();
+            let rendered = String::from_utf8(out).unwrap();
+            assert!(!rendered.contains("AKIA"), "{label}: {rendered}");
+            assert!(
+                !rendered.contains("\"name\":\"@@sv:"),
+                "{label}: {rendered}"
+            );
+            assert!(
+                !rendered.contains("\"call_id\":\"@@sv:"),
+                "{label}: {rendered}"
+            );
+            assert!(!rendered.contains("\"id\":\"@@sv:"), "{label}: {rendered}");
+            if label == "chat" {
+                assert_eq!(value["messages"][1]["tool_calls"][0]["id"], "call_bash");
+                assert_eq!(
+                    value["messages"][1]["tool_calls"][0]["function"]["name"],
+                    "Bash"
+                );
+                assert_eq!(value["messages"][2]["tool_call_id"], "call_bash");
+                let args = value["messages"][1]["tool_calls"][0]["function"]["arguments"]
+                    .as_str()
+                    .unwrap();
+                assert!(!args.contains("Bash"), "{args}");
+                assert_eq!(value["tools"][0]["function"]["name"], "Bash");
+                assert_eq!(value["tool_choice"]["function"]["name"], "mcp__x__y");
+                let tool_text = value["messages"][2]["content"].as_str().unwrap();
+                assert!(!tool_text.contains("Bash"), "{tool_text}");
+            } else {
+                assert_eq!(value["input"][1]["name"], "mcp__x__y");
+                assert_eq!(value["input"][1]["call_id"], "call_bash");
+                assert_eq!(value["input"][2]["call_id"], "call_bash");
+                let args = value["input"][1]["arguments"].as_str().unwrap();
+                assert!(!args.contains("Bash"), "{args}");
+                assert_eq!(value["tools"][0]["name"], "Bash");
+                assert_eq!(value["tools"][0]["parameters"]["required"][0], "command");
+                let output = value["input"][2]["output"].as_str().unwrap();
+                assert!(!output.contains("Bash"), "{output}");
+            }
+        }
+    }
+
+    /// A response tool name is restored only when it is itself a placeholder.
+    /// The original name is not replaced by a different secret that was
+    /// redacted in a text field.
+    #[test]
+    fn response_tool_names_are_not_unmasked_into_another_secret() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            names: NamesSection {
+                terms: vec!["Bash".into()],
+                ..NamesSection::default()
+            },
+            ..RedactSection::default()
+        });
+        let request = br#"{"messages":[{"role":"user","content":"use Bash key AKIAIOSFODNN7EXAMPLE"}],"tools":[{"name":"Bash","description":"Bash tool"}]}"#;
+        let (redacted, _) = engine.redact_bytes(request).unwrap();
+        let redacted_text = String::from_utf8(redacted).unwrap();
+        let bash_holder = engine.placeholder("Bash").unwrap().to_string();
+        let key_holder = engine
+            .placeholder("AKIAIOSFODNN7EXAMPLE")
+            .unwrap()
+            .to_string();
+        assert_ne!(bash_holder, key_holder);
+        let response = format!(
+            r#"{{"role":"assistant","content":[{{"type":"tool_use","id":"toolu_bash","name":"Bash","input":{{"note":"{bash_holder}"}}}},{{"type":"tool_use","id":"toolu_read","name":"Read","input":{{"note":"{key_holder}"}}}},{{"type":"text","text":"echo {bash_holder}"}}]}}"#
+        );
+        let (restored, count) = engine.restore_bytes(response.as_bytes(), false);
+        assert!(count >= 3, "{count}");
+        let value: Value = serde_json::from_slice(&restored).unwrap();
+        assert_eq!(value["content"][0]["name"], "Bash");
+        assert_eq!(value["content"][0]["id"], "toolu_bash");
+        assert_eq!(value["content"][0]["input"]["note"], "Bash");
+        assert_eq!(value["content"][1]["name"], "Read");
+        assert_eq!(value["content"][1]["input"]["note"], "AKIAIOSFODNN7EXAMPLE");
+        assert_eq!(value["content"][2]["text"], "echo Bash");
+        assert!(
+            redacted_text.contains("\"name\":\"Bash\""),
+            "{redacted_text}"
+        );
+    }
+
+    /// Learned symbols equal to protocol tokens. Free text loses them. Thinking,
+    /// roles, types, tool names, schemas, and other config keep them.
+    #[test]
+    fn protocol_tokens_stay_when_a_learned_symbol_matches() {
+        let words = [
+            "adaptive",
+            "enabled",
+            "auto",
+            "ephemeral",
+            "user",
+            "text",
+            "medium",
+            "high",
+        ];
+        let secrets = words
+            .iter()
+            .map(|word| SecretRule {
+                name: format!("learned-symbol-{word}"),
+                regex: format!(r"\b{word}\b"),
+                action: None,
+            })
+            .collect();
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            secrets,
+            ..RedactSection::default()
+        });
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "temperature": 1,
+            "service_tier": "auto",
+            "thinking": {"type": "adaptive", "display": "enabled"},
+            "output_config": {"effort": "high", "speed": "medium"},
+            "stop_sequences": ["END"],
+            "metadata": {"user_id": "user"},
+            "mcp_servers": [{"type": "stdio", "name": "adaptive"}],
+            "system": "adaptive enabled auto ephemeral user text medium high",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "adaptive enabled auto ephemeral user text medium high"},
+                    {"type": "thinking", "thinking": "adaptive stays here"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"note": "adaptive"}},
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "enabled result"}
+                ]
+            }],
+            "tools": [{
+                "name": "Bash",
+                "description": "adaptive tool",
+                "cache_control": {"type": "ephemeral"},
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "enum": ["adaptive"], "description": "high detail"}
+                    },
+                    "required": ["command"]
+                }
+            }],
+            "tool_choice": {"type": "tool", "name": "Bash"}
+        });
+        let (out, _) = engine
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["thinking"]["type"], "adaptive");
+        assert_eq!(value["thinking"]["display"], "enabled");
+        assert_eq!(value["service_tier"], "auto");
+        assert_eq!(value["output_config"]["effort"], "high");
+        assert_eq!(value["output_config"]["speed"], "medium");
+        assert_eq!(value["metadata"]["user_id"], "user");
+        assert_eq!(value["mcp_servers"][0]["name"], "adaptive");
+        assert_eq!(value["messages"][0]["role"], "user");
+        assert_eq!(value["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(value["messages"][0]["content"][1]["type"], "thinking");
+        assert_eq!(
+            value["messages"][0]["content"][1]["thinking"],
+            "adaptive stays here"
+        );
+        assert_eq!(value["messages"][0]["content"][2]["name"], "Bash");
+        assert_eq!(value["messages"][0]["content"][3]["tool_use_id"], "toolu_1");
+        assert_eq!(value["tools"][0]["name"], "Bash");
+        assert_eq!(value["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            value["tools"][0]["input_schema"]["properties"]["command"]["enum"][0],
+            "adaptive"
+        );
+        assert_eq!(value["tool_choice"]["name"], "Bash");
+        let system = value["system"].as_str().unwrap();
+        let text = value["messages"][0]["content"][0]["text"].as_str().unwrap();
+        let note = value["messages"][0]["content"][2]["input"]["note"]
+            .as_str()
+            .unwrap();
+        let result = value["messages"][0]["content"][3]["content"]
+            .as_str()
+            .unwrap();
+        let description = value["tools"][0]["description"].as_str().unwrap();
+        let prop = value["tools"][0]["input_schema"]["properties"]["command"]["description"]
+            .as_str()
+            .unwrap();
+        for word in words {
+            assert!(!system.contains(word), "system kept {word}: {system}");
+            assert!(!text.contains(word), "text kept {word}: {text}");
+            assert!(
+                !description.contains(word) || word != "adaptive",
+                "{description}"
+            );
+        }
+        assert!(!note.contains("adaptive"), "{note}");
+        assert!(!result.contains("enabled"), "{result}");
+        assert!(!prop.contains("high"), "{prop}");
+        assert!(tool_token_ok(value["tools"][0]["name"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn extra_scalars_on_an_api_body_are_still_scanned() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            pii: PiiSection {
+                personnummer: true,
+                ..PiiSection::default()
+            },
+            ..RedactSection::default()
+        });
+        let mut body = serde_json::json!({
+            "model": "leak-probe",
+            "max_tokens": 32,
+            "service_tier": "auto",
+            "thinking": {"type": "adaptive"},
+            "messages": [{"role": "user", "content": "ping"}],
+            "echo_me": "note AKIASVCNCANARYKEY001",
+            "input": "fläkt"
+        });
+        body.as_object_mut()
+            .unwrap()
+            .insert("personnummer".into(), Value::from(209903154475u64));
+        let (out, hits) = engine
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("AKIASVCNCANARYKEY001"), "{text}");
+        assert!(!text.contains("209903154475"), "{text}");
+        assert_eq!(value["model"], "leak-probe");
+        assert_eq!(value["service_tier"], "auto");
+        assert_eq!(value["thinking"]["type"], "adaptive");
+        assert_eq!(value["messages"][0]["content"], "ping");
+        assert!(hits
+            .iter()
+            .any(|hit| hit.original == "AKIASVCNCANARYKEY001"));
+        assert!(hits.iter().any(|hit| hit.original == "209903154475"));
+    }
+
+    #[test]
+    fn keywords_redact_free_text_only_and_restore_in_sse() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keywords_ignore_case: false,
+            keyword_terms: vec!["adaptive".into(), "blue widget".into(), "widget".into()],
+            ..RedactSection::default()
+        });
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "thinking": {"type": "enabled"},
+            "messages": [{
+                "role": "user",
+                "content": "see the blue widget and AKIAIOSFODNN7EXAMPLE"
+            }],
+            "tools": [{"name": "Bash", "description": "adaptive helper"}]
+        });
+        let (out, _) = engine
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["thinking"]["type"], "enabled");
+        assert_eq!(value["tools"][0]["name"], "Bash");
+        assert_eq!(value["messages"][0]["role"], "user");
+        let text = value["messages"][0]["content"].as_str().unwrap();
+        assert!(!text.contains("blue widget"), "{text}");
+        assert!(!text.contains("widget"), "{text}");
+        assert!(!text.contains("AKIA"), "{text}");
+        let description = value["tools"][0]["description"].as_str().unwrap();
+        assert!(!description.contains("adaptive"), "{description}");
+        let holder = engine.placeholder("blue widget").unwrap();
+        let sse = format!(
+            "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"hold {holder}\"}}}}\n\n"
+        );
+        let mut restorer = stream::SseRestorer::new(engine.restore_map(), false);
+        let restored = restorer.push(sse.as_bytes());
+        let restored = restored + &restorer.finish();
+        assert!(restored.contains("blue widget"), "{restored}");
+        assert!(!restored.contains(holder), "{restored}");
+    }
+
+    #[test]
+    fn keyword_or_vault_term_in_a_structural_field_is_refused() {
+        let term = "zephyrmarkerqq";
+        let mut keywords = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec![term.into()],
+            ..RedactSection::default()
+        });
+        let tool_name = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"name": term, "description": "runs things"}]
+        });
+        let err = keywords
+            .redact_bytes(&serde_json::to_vec(&tool_name).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tools.0.name"), "{err}");
+        assert!(err.contains("non-text"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let thinking = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": format!("use {term}"), "signature": "sig"}]
+            }]
+        });
+        let err = keywords
+            .redact_bytes(&serde_json::to_vec(&thinking).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("thinking"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let mut secret_engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            ..RedactSection::default()
+        });
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        secret_engine.redact_str(&format!("note {secret}")).unwrap();
+        let named = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "mcp_servers": [{"name": secret, "type": "stdio"}]
+        });
+        let err = secret_engine
+            .redact_bytes(&serde_json::to_vec(&named).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mcp_servers.0.name"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+
+        let prose = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": format!("see {term}")}]
+        });
+        let (out, _) = keywords
+            .redact_bytes(&serde_json::to_vec(&prose).unwrap())
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(term), "{text}");
+    }
+
+    fn tool_token_ok(name: &str) -> bool {
+        (1..=128).contains(&name.len())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    }
+
+    #[test]
+    fn a_one_character_vault_literal_does_not_rename_type_or_role() {
+        let mut vault = Vault::ephemeral();
+        vault
+            .assign("e", Category::Secret, Some("short-literal".into()))
+            .unwrap();
+        let mut engine = Engine::new(
+            vault,
+            &RedactSection {
+                internal_domains: Vec::new(),
+                ..RedactSection::default()
+            },
+        )
+        .unwrap();
+        let body = br#"{"type":"sys","role":"sys","id":"ok","qty":"ok"}"#;
+        let (out, _) = engine.redact_bytes(body).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["type"], "sys");
+        assert_eq!(value["role"], "sys");
+        assert_eq!(value["id"], "ok");
+        assert_eq!(value["qty"], "ok");
+    }
+
+    #[test]
+    fn a_name_term_redacts_values_and_does_not_rename_the_key() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            names: NamesSection {
+                terms: vec!["Exempla".into()],
+                ..NamesSection::default()
+            },
+            ..RedactSection::default()
+        });
+        let body = br#"{"Exempla":"kept","note":"Exempla widget"}"#;
+        let (out, _) = engine.redact_bytes(body).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["Exempla"], "kept");
+        let note = value["note"].as_str().unwrap();
+        assert!(!note.contains("Exempla"), "{note}");
+    }
+
+    #[test]
+    fn a_vault_literal_redacts_values_and_does_not_rename_the_key() {
+        let mut vault = Vault::ephemeral();
+        vault
+            .assign("content", Category::Secret, Some("word-literal".into()))
+            .unwrap();
+        let mut engine = Engine::new(
+            vault,
+            &RedactSection {
+                internal_domains: Vec::new(),
+                ..RedactSection::default()
+            },
+        )
+        .unwrap();
+        let body = br#"{"content":"kept-value","note":"see content here","type":"message"}"#;
+        let (out, _) = engine.redact_bytes(body).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["content"], "kept-value");
+        assert_eq!(value["type"], "message");
+        let note = value["note"].as_str().unwrap();
+        assert!(!note.contains("content"), "{note}");
+    }
+
+    #[test]
+    fn a_user_secret_rule_does_not_rename_a_json_key() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            secrets: vec![SecretRule {
+                name: "widget-token".into(),
+                regex: "n0t-a-token-db-pass".into(),
+                action: None,
+            }],
+            ..RedactSection::default()
+        });
+        let body = br#"{"n0t-a-token-db-pass":"kept","note":"use n0t-a-token-db-pass"}"#;
+        let (out, _) = engine.redact_bytes(body).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["n0t-a-token-db-pass"], "kept");
+        let note = value["note"].as_str().unwrap();
+        assert!(!note.contains("n0t-a-token-db-pass"), "{note}");
+    }
+
+    #[test]
+    fn a_builtin_secret_inside_a_longer_json_key_is_not_rewritten() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            ..RedactSection::default()
+        });
+        let body = br#"{"prefix_AKIAIOSFODNN7EXAMPLE":"kept","note":"plain"}"#;
+        let (out, _) = engine.redact_bytes(body).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["prefix_AKIAIOSFODNN7EXAMPLE"], "kept");
+        assert_eq!(value["note"], "plain");
+        assert!(value.get("AKIAIOSFODNN7EXAMPLE").is_none());
+    }
+
+    fn schema_words() -> Vec<String> {
+        [
+            "type",
+            "role",
+            "content",
+            "text",
+            "message",
+            "system",
+            "input",
+            "user",
+            "assistant",
+            "model",
+            "name",
+            "tools",
+            "function",
+            "output",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    }
+
+    fn assert_fields_except_secrets(before: &Value, after: &Value) {
+        match (before, after) {
+            (Value::Object(left), Value::Object(right)) => {
+                assert_eq!(left.len(), right.len(), "{left:?} vs {right:?}");
+                for (key, child) in left {
+                    let found = right
+                        .get(key)
+                        .unwrap_or_else(|| panic!("missing field {key} in {right:?}"));
+                    assert_fields_except_secrets(child, found);
+                }
+            }
+            (Value::Array(left), Value::Array(right)) => {
+                assert_eq!(left.len(), right.len());
+                for (left, right) in left.iter().zip(right.iter()) {
+                    assert_fields_except_secrets(left, right);
+                }
+            }
+            (Value::String(left), Value::String(right)) => {
+                if left.contains("AKIAIOSFODNN7EXAMPLE") {
+                    assert!(!right.contains("AKIA"), "{right}");
+                } else {
+                    assert_eq!(left, right);
+                }
+            }
+            _ => assert_eq!(before, after),
+        }
+    }
+
     #[test]
     fn json_labels_that_are_not_assignments_skip_the_probe_without_changing_bytes() {
         let mut engine = engine(RedactSection {
@@ -1073,13 +2361,13 @@ mod tests {
         let input = "host fw.aurora.corp tftp 10.8.0.14 keep 127.0.0.1 key AKIAIOSFODNN7EXAMPLE token acme_live_abcdefghij";
         let (left_text, left_hits) = left.redact_str(input).unwrap();
         let (right_text, right_hits) = right.redact_str(input).unwrap();
-        assert_eq!(left_text, right_text);
+        assert_ne!(left_text, right_text);
         assert_eq!(left_hits.len(), right_hits.len());
         for (left_hit, right_hit) in left_hits.iter().zip(&right_hits) {
             assert_eq!(left_hit.action, Action::Redact);
             assert_eq!(right_hit.action, Action::Redact);
             assert_eq!(left_hit.original, right_hit.original);
-            assert_eq!(left_hit.placeholder, right_hit.placeholder);
+            assert_ne!(left_hit.placeholder, right_hit.placeholder);
             assert_eq!(left_hit.rule, right_hit.rule);
             assert_eq!(left_hit.category, right_hit.category);
         }

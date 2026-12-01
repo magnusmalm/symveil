@@ -132,6 +132,14 @@ impl Masker for SecretMasker {
     }
 }
 
+/// Builtin secret that is the entire string. Vault literals and learned
+/// rules are not included: a JSON key is renamed only for this hit.
+pub(crate) fn builtin_whole_key(text: &str) -> Option<SecretHit> {
+    static SET: std::sync::LazyLock<SecretSet> =
+        std::sync::LazyLock::new(|| SecretSet::compile(&[]).expect("builtin secret rules compile"));
+    SET.whole_text_builtin(text)
+}
+
 fn secret_candidate(hit: SecretHit) -> Candidate {
     Candidate {
         start: hit.start,

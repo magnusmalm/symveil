@@ -217,6 +217,7 @@ fn assert_shape(value: &Value) {
     assert!(value["learned"].get("hosts").is_some());
     assert!(value["learned"].get("symbols").is_some());
     assert!(value["learned"].get("skips").is_some());
+    assert!(value["learned"].get("common_words").is_some());
     assert!(value["vault"].get("exists").is_some());
     assert!(value["vault"].get("writable").is_some());
     assert!(value["proxy"].get("timeout_secs").is_some());
@@ -1027,6 +1028,56 @@ fn proxy_startup_prints_a_short_summary_without_terms() {
 }
 
 #[test]
+fn check_counts_common_words_without_printing_them() {
+    let tmp = Temp::new("common-words");
+    let repo = tmp.repo();
+    let port = free_port();
+    let learned = repo.join("learned.toml");
+    fs::write(
+        &learned,
+        r#"
+version = 1
+
+[names]
+terms = ["Bash"]
+
+[[symbols]]
+name = "learned-symbol-0000000000000001"
+regex = "\\bRead\\b"
+
+[[symbols]]
+name = "learned-symbol-0000000000000002"
+regex = "\\bzephyrmarkerqq\\b"
+
+[[secrets]]
+name = "learned-host-0000000000000003"
+regex = "read\\.bash"
+
+[[secrets]]
+name = "learned-host-0000000000000004"
+regex = "db\\.zephyrmarkerqq\\.example"
+"#,
+    )
+    .unwrap();
+    set_mode(&learned, 0o600);
+    write_config(&repo, &with_learned(&clean_body(port), &learned));
+    let out = run(
+        &tmp.home(),
+        &["check", "--json", "--repo", repo.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}\n{}", out.stderr, out.stdout);
+    assert!(!out.stdout.contains("Read"), "{}", out.stdout);
+    assert!(!out.stdout.contains("Bash"), "{}", out.stdout);
+    assert!(!out.stdout.contains("zephyrmarkerqq"), "{}", out.stdout);
+    assert!(!out.stdout.contains("read.bash"), "{}", out.stdout);
+    let value: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(value["learned"]["common_words"], 2);
+    assert_eq!(value["learned"]["symbols"], 1);
+    assert_eq!(value["learned"]["hosts"], 1);
+    assert_eq!(value["learned"]["terms"], 1);
+}
+
+#[test]
 fn check_timings_are_durations_and_bytes_only() {
     let tmp = Temp::new("timings");
     let repo = tmp.repo();
@@ -1085,6 +1136,65 @@ fn check_timings_are_durations_and_bytes_only() {
     assert!(value["timings"]["total_ms"].as_f64().is_some(), "{value}");
     assert!(value["timings"].get("text").is_none());
     assert_both_hidden(&json);
+}
+
+#[test]
+fn check_keyword_mode_counts_terms_and_prints_learned_off() {
+    let tmp = Temp::new("keywords");
+    let repo = tmp.repo();
+    let port = free_port();
+    let learned = repo.join("learned.toml");
+    fs::write(&learned, "[names]\nterms = [\"Bash\"]\n").unwrap();
+    set_mode(&learned, 0o600);
+    let keywords = repo.join("keywords.txt");
+    fs::write(&keywords, "# comment\nzephyrmarkerqq\nblue widget\n").unwrap();
+    set_mode(&keywords, 0o600);
+    let body = clean_body(port).replace(
+        "high_entropy = false\n",
+        "high_entropy = false\nlearned = \"learned.toml\"\nkeywords = \"keywords.txt\"\n",
+    );
+    write_config(&repo, &body);
+    let loaded = run(
+        &tmp.home(),
+        &["check", "--json", "--repo", repo.to_str().unwrap()],
+    );
+    assert!(
+        loaded.status.success(),
+        "{}\n{}",
+        loaded.stderr,
+        loaded.stdout
+    );
+    let loaded_value: Value = serde_json::from_str(&loaded.stdout).unwrap();
+    assert_eq!(loaded_value["names"]["terms"], 2);
+    assert_eq!(loaded_value["learned"]["off"], false);
+    assert_eq!(loaded_value["keywords"]["count"], 2);
+    let out = run(
+        &tmp.home(),
+        &[
+            "check",
+            "--json",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--no-learned",
+            "--keywords",
+            keywords.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{}\n{}", out.stderr, out.stdout);
+    assert!(
+        out.stdout.contains("\"off\": true") || out.stdout.contains("\"off\":true"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("zephyrmarkerqq"), "{}", out.stdout);
+    assert!(!out.stdout.contains("Bash"), "{}", out.stdout);
+    assert!(!out.stdout.contains("blue widget"), "{}", out.stdout);
+    let value: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(value["learned"]["off"], true);
+    assert_eq!(value["learned"]["loaded"], false);
+    assert_eq!(value["names"]["terms"], 1);
+    assert_eq!(value["keywords"]["count"], 2);
+    assert_eq!(value["keywords"]["ignore_case"], false);
 }
 
 struct ChildGuard(Option<Child>);

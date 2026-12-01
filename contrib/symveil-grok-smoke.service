@@ -1,0 +1,13 @@
+# Optional user unit. Not installed by the build or by CI.
+# Copy after substituting @ROOT@ with the checkout path:
+#   sed "s#@ROOT@#$(pwd)#" contrib/symveil-grok-smoke.service \
+#     > ~/.config/systemd/user/symveil-grok-smoke.service
+# The service runs the subscription smoke. It does not read a CI secret.
+
+[Unit]
+Description=SymVeil Grok subscription smoke
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=@ROOT@/contrib/grok-smoke-notify.sh

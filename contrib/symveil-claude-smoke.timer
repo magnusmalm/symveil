@@ -1,0 +1,14 @@
+# Weekly subscription smoke. Local user bus only.
+#   cp contrib/symveil-claude-smoke.timer ~/.config/systemd/user/
+#   systemctl --user enable --now symveil-claude-smoke.timer
+
+[Unit]
+Description=Weekly SymVeil Claude subscription smoke
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+Unit=symveil-claude-smoke.service
+
+[Install]
+WantedBy=timers.target

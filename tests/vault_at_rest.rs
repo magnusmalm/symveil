@@ -208,9 +208,10 @@ async fn proxy_migrates_a_plaintext_vault_and_restores_the_old_placeholder() {
     assert_eq!(response.status(), 200, "{}", proxy.logs());
     let forwarded = String::from_utf8(hits.lock().unwrap()[0].clone()).unwrap();
     assert!(
-        forwarded.contains(placeholder),
-        "migration kept the old placeholder, got {forwarded}"
+        !forwarded.contains(placeholder),
+        "a new request must use the keyed placeholder, got {forwarded}"
     );
+    assert!(forwarded.contains("@@sv:"), "{forwarded}");
     assert!(!forwarded.contains(&natural), "{forwarded}");
     let text = response.text().await.unwrap();
     assert!(text.contains(SECRET), "{text}");

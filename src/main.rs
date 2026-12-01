@@ -14,10 +14,26 @@ use symveil::build_engine;
 #[cfg(feature = "identifiers")]
 use symveil::category::Category;
 use symveil::check;
-use symveil::config::{resolve_path, Action, Config};
+use symveil::config::{resolve_path, Action, Config, LearnedSource};
 use symveil::proxy::{self, AppState};
 use symveil::redact::{self as policy, Hit};
 use symveil::vault::Vault;
+
+/// Flush every log write. A background proxy's stdout is a file, and a later
+/// `SIGTERM` would otherwise drop lines still sitting in the buffer.
+struct LineFlush<W>(W);
+
+impl<W: Write> Write for LineFlush<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.0.write(buf)?;
+        self.0.flush()?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
 
 #[cfg(feature = "identifiers")]
 use symveil::{index_repo, IndexOptions, IndexReport};
@@ -97,6 +113,15 @@ struct ProxyArgs {
     /// Same as `--check`.
     #[arg(long)]
     dry_run: bool,
+    /// Keyword file. One term per line. Overrides `[redact] keywords`.
+    #[arg(long)]
+    keywords: Option<PathBuf>,
+    /// Match keywords without regard to case.
+    #[arg(long)]
+    keywords_ignore_case: bool,
+    /// Do not load a learned file.
+    #[arg(long)]
+    no_learned: bool,
 }
 
 #[derive(clap::Args)]
@@ -122,6 +147,15 @@ struct CheckArgs {
     /// Print per-phase milliseconds and the learned file size. No file text.
     #[arg(long)]
     timings: bool,
+    /// Keyword file. One term per line. Overrides `[redact] keywords`.
+    #[arg(long)]
+    keywords: Option<PathBuf>,
+    /// Match keywords without regard to case.
+    #[arg(long)]
+    keywords_ignore_case: bool,
+    /// Do not load a learned file.
+    #[arg(long)]
+    no_learned: bool,
 }
 
 #[derive(clap::Args)]
@@ -170,6 +204,11 @@ struct LearnArgs {
     /// Print scan progress even when this flag is the only progress switch.
     #[arg(long)]
     progress: bool,
+    /// Print file and category counts, including how many symbol, host, and
+    /// domain candidates are common words. Does not prompt or write a file,
+    /// and does not print the words.
+    #[arg(long)]
+    stats: bool,
 }
 
 #[derive(clap::Args)]
@@ -239,6 +278,7 @@ fn learn_options(args: LearnArgs) -> LearnOptions {
         progress,
         progress_tty: symveil_learn::stderr_is_tty(),
         slow_threshold: std::time::Duration::from_secs(2),
+        stats: args.stats,
     }
 }
 
@@ -373,6 +413,9 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
             openai_base: args.openai_base.clone(),
             anthropic_base: args.anthropic_base.clone(),
             timings: false,
+            keywords: args.keywords.clone(),
+            keywords_ignore_case: args.keywords_ignore_case,
+            no_learned: args.no_learned,
         })?;
         print!("{}", report.to_text());
         io::stdout().flush()?;
@@ -382,12 +425,30 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "symveil=info".into()),
+                .unwrap_or_else(|_| "symveil=info,symveil_core=info".into()),
         )
         .with_target(false)
+        .with_writer(|| LineFlush(io::stdout()))
         .init();
 
-    let (root, mut cfg) = load_context(&args.repo, args.config.as_deref())?;
+    let root = args
+        .repo
+        .canonicalize()
+        .with_context(|| format!("open {}", args.repo.display()))?;
+    if !root.is_dir() {
+        anyhow::bail!("{} is not a directory", root.display());
+    }
+    let mut cfg = Config::load_unmerged(&root, args.config.as_deref())?;
+    if args.no_learned {
+        cfg.redact.learned = LearnedSource::Off;
+    }
+    if let Some(path) = &args.keywords {
+        cfg.redact.keywords = Some(path.to_string_lossy().into_owned());
+    }
+    if args.keywords_ignore_case {
+        cfg.redact.keywords_ignore_case = true;
+    }
+    cfg.apply_runtime_sources(&root)?;
     if let Some(port) = args.port {
         cfg.proxy.port = port;
     }
@@ -412,13 +473,14 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     } else {
         AuditLog::open(&audit_path)?
     };
-    let state = AppState::new(
+    let mut state = AppState::new(
         engine,
         cfg.proxy.openai_base.clone(),
         cfg.proxy.anthropic_base.clone(),
         audit,
         cfg.proxy.timeout_secs,
     )?;
+    state.learned_off = cfg.redact.learned.is_off();
 
     let addr: SocketAddr = format!("{}:{}", cfg.proxy.listen, cfg.proxy.port)
         .parse()
@@ -473,6 +535,9 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         openai_base: None,
         anthropic_base: None,
         timings: args.timings,
+        keywords: args.keywords,
+        keywords_ignore_case: args.keywords_ignore_case,
+        no_learned: args.no_learned,
     })?;
     if args.json {
         print!("{}", report.to_json()?);
