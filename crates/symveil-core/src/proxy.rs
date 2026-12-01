@@ -44,6 +44,9 @@ pub struct AppState {
     pub openai_base: String,
     pub anthropic_base: String,
     pub audit: Arc<Mutex<AuditLog>>,
+    /// Learned rules were not loaded. The high-redaction warning then uses
+    /// the relative threshold and counts keyword, vault, and detector hits.
+    pub learned_off: bool,
 }
 
 impl AppState {
@@ -60,6 +63,7 @@ impl AppState {
             openai_base,
             anthropic_base,
             audit: Arc::new(Mutex::new(audit)),
+            learned_off: false,
         })
     }
 }
@@ -156,7 +160,7 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     let decoded = prepared.body;
     let wants_stream = request_wants_stream(&decoded);
 
-    let (redacted, hits, map, binaries) = {
+    let (redacted, hits, map, binaries, vault_entries) = {
         let mut engine = state.engine.lock().unwrap_or_else(|err| err.into_inner());
         let redacted = match engine.redact_bytes(&decoded) {
             Ok(pair) => pair,
@@ -167,7 +171,8 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
         }
         let map = engine.restore_map();
         let binaries = engine.take_binary_notes();
-        (redacted.0, redacted.1, map, binaries)
+        let vault_entries = engine.vault_entries();
+        (redacted.0, redacted.1, map, binaries, vault_entries)
     };
 
     if let Ok(mut audit) = state.audit.lock() {
@@ -203,12 +208,13 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     }
     let redaction_count = redact::redact_count(&hits);
     let tokens = estimate_tokens(&decoded);
-    if redaction_is_excessive(redaction_count, tokens) {
+    if redaction_is_excessive(redaction_count, tokens, state.learned_off) {
         tracing::warn!(
             path = %path,
             redactions = redaction_count,
             tokens,
-            "many redactions in one request; learned symbols or hosts may be ordinary words. symveil check prints common_words and does not print the words"
+            "{}",
+            redaction_notice(state.learned_off, vault_entries, &hits)
         );
     }
     // api.x.ai rejects include values the subscription host accepts. The
@@ -342,8 +348,44 @@ fn estimate_tokens(body: &[u8]) -> usize {
 
 /// More than 500 redactions, or more than 5% of the token estimate once the
 /// body is large enough that one secret is not the whole request.
-fn redaction_is_excessive(redactions: usize, tokens: usize) -> bool {
-    redactions > 500 || (tokens >= 40 && redactions.saturating_mul(20) > tokens)
+///
+/// With learned rules off, only the 5% test applies. A keyword list on a
+/// long request can pass 500 replacements and still be a small share of the
+/// tokens.
+fn redaction_is_excessive(redactions: usize, tokens: usize, learned_off: bool) -> bool {
+    let relative = tokens >= 40 && redactions.saturating_mul(20) > tokens;
+    if learned_off {
+        relative
+    } else {
+        redactions > 500 || relative
+    }
+}
+
+/// Count-only text for the high-redaction warning. Matched text is not included.
+fn redaction_notice(
+    learned_off: bool,
+    vault_entries: usize,
+    hits: &[crate::redact::Hit],
+) -> String {
+    if !learned_off {
+        return "many redactions in one request; learned symbols or hosts may be ordinary words. symveil check prints common_words and does not print the words"
+            .to_string();
+    }
+    let mut keywords = 0usize;
+    let mut detectors = 0usize;
+    for hit in hits {
+        if hit.action != Action::Redact {
+            continue;
+        }
+        if hit.rule.as_deref() == Some("keyword") {
+            keywords += 1;
+        } else {
+            detectors += 1;
+        }
+    }
+    format!(
+        "many redactions in one request; learned off. keywords={keywords} vault={vault_entries} detectors={detectors}. symveil check prints counts and does not print the terms"
+    )
 }
 
 fn stream_body(
@@ -628,11 +670,47 @@ mod tests {
 
     #[test]
     fn a_small_secret_does_not_trip_the_redaction_warning() {
-        assert!(!redaction_is_excessive(1, 10));
-        assert!(!redaction_is_excessive(2, 40));
-        assert!(redaction_is_excessive(501, 10_000));
-        assert!(redaction_is_excessive(3, 40));
+        assert!(!redaction_is_excessive(1, 10, false));
+        assert!(!redaction_is_excessive(2, 40, false));
+        assert!(redaction_is_excessive(501, 10_000, false));
+        assert!(redaction_is_excessive(3, 40, false));
         assert_eq!(estimate_tokens(b"{\"model\":\"claude\"}"), 2);
+    }
+
+    #[test]
+    fn learned_off_warns_on_the_share_of_tokens_and_counts_only() {
+        assert!(!redaction_is_excessive(666, 25_000, true));
+        assert!(!redaction_is_excessive(501, 30, true));
+        assert!(redaction_is_excessive(2_000, 25_000, true));
+        assert!(redaction_is_excessive(501, 10_000, false));
+        let term = "zephyrmarkerqq";
+        let hits = vec![
+            crate::redact::Hit {
+                original: term.to_string(),
+                placeholder: "@@sv:0123abcd@@".to_string(),
+                category: Category::Identifier,
+                rule: Some("keyword".to_string()),
+                action: crate::config::Action::Redact,
+            },
+            crate::redact::Hit {
+                original: "AKIAIOSFODNN7EXAMPLE".to_string(),
+                placeholder: "@@sv:89abcdef@@".to_string(),
+                category: Category::Secret,
+                rule: Some("aws-access-key-id".to_string()),
+                action: crate::config::Action::Redact,
+            },
+        ];
+        let notice = redaction_notice(true, 4, &hits);
+        assert!(notice.contains("learned off"), "{notice}");
+        assert!(notice.contains("keywords=1"), "{notice}");
+        assert!(notice.contains("vault=4"), "{notice}");
+        assert!(notice.contains("detectors=1"), "{notice}");
+        assert!(!notice.contains(term), "{notice}");
+        assert!(!notice.contains("AKIAIOSFODNN7EXAMPLE"), "{notice}");
+        assert!(!notice.contains("ordinary words"), "{notice}");
+        let learned = redaction_notice(false, 4, &hits);
+        assert!(learned.contains("ordinary words"), "{learned}");
+        assert!(!learned.contains(term), "{learned}");
     }
 
     #[test]

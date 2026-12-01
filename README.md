@@ -424,6 +424,25 @@ symveil proxy --repo /path/to/project --no-learned --keywords ~/.symveil-rcsos/k
 
 `check` prints `keywords count=N` and `learned off`. It does not print the terms.
 
+With learned rules off, a request is logged as a high-redaction warning only when the redactions are more than 5% of its token estimate and the body has at least 40 tokens. The line counts keyword hits, vault entries, and other detector hits. It does not name the terms. With learned rules on, the warning also fires above 500 redactions, and it still points at `common_words`.
+
+## Keyword mode quickstart
+
+Write the keyword file yourself, one term per line, in a directory that is not the project and not this repository. Build the release binary, then start from the project directory:
+
+```bash
+cargo build --release --locked
+SYMVEIL_STATE="$HOME/.symveil-rcsos" scripts/symveil-up
+```
+
+`scripts/symveil-up` uses `SYMVEIL_STATE`, or one directory argument. It requires `target/release/symveil`. It runs `symveil check --no-learned --keywords "$SYMVEIL_STATE/keywords.txt"` and exits if that file is missing, empty, or learned rules are not off. It starts the proxy in the background on `127.0.0.1:8787` (`SYMVEIL_PORT` selects another port) with `--anthropic-base https://api.anthropic.com` and `--openai-base https://api.openai.com`, and appends the proxy log to `$SYMVEIL_STATE/proxy.log`. That log is the count lines (method, path, status, redactions), not request bodies. After `GET /health` returns ok, it runs `scripts/symveil-claude --disallowed-tools "WebFetch,WebSearch"` in the current directory. When Claude exits, the proxy stops and one line prints the request count, the status counts, and the total redactions. The script refuses to run when the current directory is this repository or the state directory.
+
+```bash
+scripts/symveil-up "$HOME/.symveil-rcsos"
+```
+
+SymVeil redacts traffic that goes through the proxy. It does not sandbox the agent.
+
 ## Learning lists
 
 `symveil learn <path>` scans a local directory and helps you write `[redact.names]`, extra secret and symbol rules, and allow entries. The directory is often a checkout on a VPN mount or a LAN share. To the command it is only a filesystem path.
@@ -448,7 +467,7 @@ A learned literal is wrapped in `\b` only on a side that is a word boundary in t
 
 The default output is `$XDG_CONFIG_HOME/symveil/learned.toml`, or `~/.config/symveil/learned.toml`. `--out` chooses another path, which must not be inside the scanned tree. The file is mode `0600`. It holds the strings you marked, including secrets, because the proxy has to match them and a later run has to know what you decided. Do not commit it.
 
-On startup the proxy merges that file when `[redact] learned` points at it, or `SYMVEIL_LEARNED` is set, or the default path exists. Names and people append to `[redact.names]`. Secret and symbol rows append to `[[redact.secrets]]`. Keep rows append to `redact.allow`. Allow entries are exact. A builtin secret is still masked if you kept it: allow does not exempt secrets. An email is still masked when `[redact.pii] email` is on. A missing default file is not an error. A path you set that is missing is an error. A request with more than 500 redactions, or more than 5% of its tokens once the body is long enough that one secret is not the whole request, is logged as a warning. The line names the path and the counts, and points at `symveil check`. It does not include the redacted text.
+On startup the proxy merges that file when `[redact] learned` points at it, or `SYMVEIL_LEARNED` is set, or the default path exists. Names and people append to `[redact.names]`. Secret and symbol rows append to `[[redact.secrets]]`. Keep rows append to `redact.allow`. Allow entries are exact. A builtin secret is still masked if you kept it: allow does not exempt secrets. An email is still masked when `[redact.pii] email` is on. A missing default file is not an error. A path you set that is missing is an error. A request with more than 500 redactions, or more than 5% of its tokens once the body is long enough that one secret is not the whole request, is logged as a warning. The line names the path and the counts, and points at `symveil check`. It does not include the redacted text. With learned rules off, only the 5% test is used, and the line counts keyword hits, vault entries, and other detector hits instead of mentioning learned symbols.
 
 This is a mechanical pass over tokens, string literals, the builtin secret detectors (including base64), high-entropy tokens, addresses, hosts, and repeated capitalised words in comments. Common keywords are dropped. It will miss names you did not type and secrets that do not look like the builtin shapes. It will also flag words that are not sensitive. A clean report does not mean a later request is safe to send. The proxy only sees clients that use it. Learn does not sandbox anything.
 

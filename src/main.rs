@@ -19,6 +19,22 @@ use symveil::proxy::{self, AppState};
 use symveil::redact::{self as policy, Hit};
 use symveil::vault::Vault;
 
+/// Flush every log write. A background proxy's stdout is a file, and a later
+/// `SIGTERM` would otherwise drop lines still sitting in the buffer.
+struct LineFlush<W>(W);
+
+impl<W: Write> Write for LineFlush<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.0.write(buf)?;
+        self.0.flush()?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 #[cfg(feature = "identifiers")]
 use symveil::{index_repo, IndexOptions, IndexReport};
 
@@ -412,6 +428,7 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
                 .unwrap_or_else(|_| "symveil=info,symveil_core=info".into()),
         )
         .with_target(false)
+        .with_writer(|| LineFlush(io::stdout()))
         .init();
 
     let root = args
@@ -456,13 +473,14 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     } else {
         AuditLog::open(&audit_path)?
     };
-    let state = AppState::new(
+    let mut state = AppState::new(
         engine,
         cfg.proxy.openai_base.clone(),
         cfg.proxy.anthropic_base.clone(),
         audit,
         cfg.proxy.timeout_secs,
     )?;
+    state.learned_off = cfg.redact.learned.is_off();
 
     let addr: SocketAddr = format!("{}:{}", cfg.proxy.listen, cfg.proxy.port)
         .parse()

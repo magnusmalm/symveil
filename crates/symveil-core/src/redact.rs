@@ -415,6 +415,11 @@ impl Engine {
         self.vault.placeholder(original)
     }
 
+    /// Entries stored in the vault. The count does not include the values.
+    pub fn vault_entries(&self) -> usize {
+        self.vault.len()
+    }
+
     pub fn save_if_dirty(&mut self) -> Result<()> {
         if self.vault.is_dirty() {
             self.vault.save()?;

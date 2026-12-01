@@ -161,6 +161,7 @@ fn shellcheck_launch_scripts() {
             "sh",
             "-x",
             "scripts/symveil-claude",
+            "scripts/symveil-up",
             "scripts/symveil-grok",
             "scripts/symveil-common.sh",
             "scripts/grok-smoke.sh",
@@ -1426,3 +1427,322 @@ elif sys.argv[1] == "forward":
 else:
     sys.exit(2)
 "#;
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn run_up(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Captured {
+    let mut cmd = Command::new(repo().join("scripts/symveil-up"));
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_remove("SYMVEIL_STATE")
+        .env_remove("SYMVEIL_PROXY")
+        .env_remove("SYMVEIL_BIN")
+        .env_remove("SYMVEIL_PORT");
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let output = cmd.output().unwrap();
+    Captured {
+        status: output.status.code().unwrap_or(1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+const TERM: &str = "zephyrmarkerqq";
+
+fn assert_term_hidden(text: &str) {
+    assert!(!text.contains(TERM), "{text}");
+}
+
+#[test]
+fn up_refuses_without_a_state_directory() {
+    let project = temp_dir("up-no-state");
+    let captured = run_up(&project, &[], &[]);
+    assert_ne!(captured.status, 0, "{}", captured.stderr);
+    assert!(
+        captured.stderr.contains("SYMVEIL_STATE"),
+        "{}",
+        captured.stderr
+    );
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn up_refuses_the_symveil_repository_and_the_state_directory() {
+    let state = temp_dir("up-state-refuse");
+    let repo_run = run_up(&repo(), &[], &[("SYMVEIL_STATE", state.to_str().unwrap())]);
+    assert_ne!(repo_run.status, 0, "{}", repo_run.stderr);
+    assert!(
+        repo_run.stderr.contains("symveil repository"),
+        "{}",
+        repo_run.stderr
+    );
+
+    let state_run = run_up(&state, &[state.to_str().unwrap()], &[]);
+    assert_ne!(state_run.status, 0, "{}", state_run.stderr);
+    assert!(
+        state_run.stderr.contains("state directory"),
+        "{}",
+        state_run.stderr
+    );
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn up_refuses_a_missing_release_build() {
+    let project = temp_dir("up-no-bin-project");
+    let state = temp_dir("up-no-bin-state");
+    let captured = run_up(
+        &project,
+        &[],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", "/no/such/symveil-up-binary"),
+        ],
+    );
+    assert_ne!(captured.status, 0, "{}", captured.stderr);
+    assert!(
+        captured.stderr.contains("release build is missing"),
+        "{}",
+        captured.stderr
+    );
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn up_refuses_a_missing_or_empty_keyword_file() {
+    let project = temp_dir("up-empty-project");
+    let state = temp_dir("up-empty-state");
+    let bin = env!("CARGO_BIN_EXE_symveil");
+    let missing = run_up(
+        &project,
+        &[],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", bin),
+            ("SYMVEIL_TEST_FILE_KEY", "1"),
+        ],
+    );
+    assert_ne!(missing.status, 0, "{}", missing.stderr);
+    assert!(
+        missing.stderr.contains("check failed") || missing.stderr.contains("does not exist"),
+        "{}",
+        missing.stderr
+    );
+    assert_term_hidden(&missing.stdout);
+    assert_term_hidden(&missing.stderr);
+
+    std::fs::write(state.join("keywords.txt"), "# comment\n\n").unwrap();
+    let empty = run_up(
+        &project,
+        &[],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", bin),
+            ("SYMVEIL_TEST_FILE_KEY", "1"),
+        ],
+    );
+    assert_ne!(empty.status, 0, "{}", empty.stderr);
+    assert!(
+        empty.stderr.contains("keywords file is empty"),
+        "{}",
+        empty.stderr
+    );
+    assert_term_hidden(&empty.stdout);
+    assert_term_hidden(&empty.stderr);
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn up_refuses_when_learned_is_not_off() {
+    let project = temp_dir("up-learned-project");
+    let state = temp_dir("up-learned-state");
+    let capture = temp_dir("up-learned-capture");
+    std::fs::write(state.join("keywords.txt"), format!("{TERM}\n")).unwrap();
+    let marker = state.join("proxy-started");
+    let fake = capture.join("symveil");
+    write_exe(
+        &fake,
+        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = check ]; then\n  printf '%s\\n' '{\"learned\":{\"off\":false},\"keywords\":{\"count\":1}}'\n  exit 0\nfi\nprintf '%s\\n' started > \"${MARKER:?}\"\nexit 99\n",
+    );
+    let captured = run_up(
+        &project,
+        &[],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", fake.to_str().unwrap()),
+            ("MARKER", marker.to_str().unwrap()),
+        ],
+    );
+    assert_ne!(captured.status, 0, "{}", captured.stderr);
+    assert!(
+        captured.stderr.contains("learned is not off"),
+        "{}",
+        captured.stderr
+    );
+    assert!(!marker.exists(), "proxy started when learned was not off");
+    assert_term_hidden(&captured.stdout);
+    assert_term_hidden(&captured.stderr);
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&capture);
+}
+
+#[test]
+fn up_starts_the_proxy_and_claude_then_stops_it() {
+    let project = temp_dir("up-run-project");
+    let state = temp_dir("up-run-state");
+    let capture = temp_dir("up-run-capture");
+    let home = temp_dir("up-run-home");
+    std::fs::write(state.join("keywords.txt"), format!("# comment\n{TERM}\n")).unwrap();
+    install_fakes(&capture);
+    let port = free_port().to_string();
+    let captured = run_up(
+        &project,
+        &["--print", "hello"],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil")),
+            ("SYMVEIL_PORT", &port),
+            ("SYMVEIL_TEST_FILE_KEY", "1"),
+            ("HOME", home.to_str().unwrap()),
+            ("CAPTURE", capture.to_str().unwrap()),
+            (
+                "PATH",
+                &format!(
+                    "{}:{}",
+                    capture.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            ),
+        ],
+    );
+    assert_eq!(captured.status, 0, "stderr:\n{}", captured.stderr);
+    assert!(
+        captured
+            .stdout
+            .contains("symveil-up: requests=0 statuses=none redactions=0"),
+        "{}",
+        captured.stdout
+    );
+    let args = std::fs::read_to_string(capture.join("args")).unwrap();
+    assert!(args.contains("--disallowed-tools"), "{args}");
+    assert!(args.contains("WebFetch,WebSearch"), "{args}");
+    assert!(args.contains("--print"), "{args}");
+    let base = std::fs::read_to_string(capture.join("anthropic_base")).unwrap();
+    assert_eq!(base, format!("http://127.0.0.1:{port}\n"));
+    let log = std::fs::read_to_string(state.join("proxy.log")).unwrap();
+    assert!(log.contains("https://api.anthropic.com"), "{log}");
+    assert!(log.contains("https://api.openai.com"), "{log}");
+    assert_term_hidden(&captured.stdout);
+    assert_term_hidden(&captured.stderr);
+    assert_term_hidden(&log);
+    let health = Command::new("curl")
+        .args([
+            "-fsS",
+            "--max-time",
+            "1",
+            &format!("http://127.0.0.1:{port}/health"),
+        ])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(
+        !health.success(),
+        "proxy still answered after claude exited"
+    );
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&capture);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn up_summarizes_request_statuses_and_redactions() {
+    let project = temp_dir("up-sum-project");
+    let state = temp_dir("up-sum-state");
+    let capture = temp_dir("up-sum-capture");
+    let home = temp_dir("up-sum-home");
+    std::fs::write(state.join("keywords.txt"), format!("{TERM}\n")).unwrap();
+    install_fakes(&capture);
+    let fake = capture.join("symveil");
+    write_exe(
+        &fake,
+        r#"#!/usr/bin/env python3
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+if len(sys.argv) > 1 and sys.argv[1] == "check":
+    sys.stdout.write('{"learned":{"off":true},"keywords":{"count":1}}\n')
+    raise SystemExit(0)
+port = 8787
+if "--port" in sys.argv:
+    port = int(sys.argv[sys.argv.index("--port") + 1])
+sys.stdout.write(
+    "INFO method=POST path=/v1/messages redactions=4 binaries=0 streaming=true status=200 request_encoding=identity proxied\n"
+)
+sys.stdout.write(
+    "INFO method=POST path=/v1/messages redactions=1 binaries=0 streaming=false status=400 request_encoding=identity proxied\n"
+)
+sys.stdout.flush()
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"status":"ok"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        return
+
+HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#,
+    );
+    let port = free_port().to_string();
+    let captured = run_up(
+        &project,
+        &[],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", fake.to_str().unwrap()),
+            ("SYMVEIL_PORT", &port),
+            ("HOME", home.to_str().unwrap()),
+            ("CAPTURE", capture.to_str().unwrap()),
+            (
+                "PATH",
+                &format!(
+                    "{}:{}",
+                    capture.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            ),
+        ],
+    );
+    assert_eq!(captured.status, 0, "stderr:\n{}", captured.stderr);
+    assert!(
+        captured
+            .stdout
+            .contains("symveil-up: requests=2 statuses=200:1,400:1 redactions=5"),
+        "stdout:\n{}\nstderr:\n{}",
+        captured.stdout,
+        captured.stderr
+    );
+    let log = std::fs::read_to_string(state.join("proxy.log")).unwrap();
+    assert_term_hidden(&log);
+    assert_term_hidden(&captured.stdout);
+    assert_term_hidden(&captured.stderr);
+    assert!(!log.contains("echo_me"), "{log}");
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&capture);
+    let _ = std::fs::remove_dir_all(&home);
+}
