@@ -257,8 +257,24 @@ impl Engine {
         })
     }
 
+    /// Scan a JSON object key. `type` and `role` stay, so a Responses input
+    /// item keeps the fields xAI requires. Every other key is scanned the
+    /// same way as a string value.
+    fn redact_key(&mut self, key: &str) -> Result<(String, Vec<Hit>)> {
+        if key == "type" || key == "role" {
+            return Ok((key.to_string(), Vec::new()));
+        }
+        self.redact_str(key)
+    }
+
     /// Object keys are scanned, and a string value is also tried in its key's
     /// assignment context so `"password": "…"` matches the same rule as text.
+    ///
+    /// `type` and `role` are never renamed. xAI treats an input item with no
+    /// `type` as a message and then requires `role`. A learned term or a short
+    /// vault literal that matches those words would otherwise delete the
+    /// fields and every Responses call would come back 422. A secret used as
+    /// some other key is still masked.
     fn redact_object(
         &mut self,
         map: &mut serde_json::Map<String, Value>,
@@ -268,7 +284,7 @@ impl Engine {
         let mut rebuilt = Vec::with_capacity(keys.len());
         for key in keys {
             let mut child = map.remove(&key).expect("key present");
-            let (redacted_key, key_hits) = self.redact_str(&key)?;
+            let (redacted_key, key_hits) = self.redact_key(&key)?;
             hits.extend(key_hits);
             if let Value::String(text) = &child {
                 if let Some(hit) = self.labeled_value_hit(&key, text)? {
@@ -946,6 +962,173 @@ mod tests {
             restored_text.contains("key AKIAIOSFODNN7EXAMPLE"),
             "{restored_text}"
         );
+    }
+
+    /// Grok Build's session-title call and a later chat turn. The shapes are
+    /// the public Responses items: a message carries `type` and `role`, a
+    /// reasoning item carries `type` and no `role`, and a function call
+    /// carries `type` and no `role`. Learned terms and a one-character vault
+    /// literal that match `type` and `role` must not rename those keys.
+    #[test]
+    fn responses_type_and_role_survive_terms_that_match_the_keys() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            names: NamesSection {
+                terms: vec!["type".into(), "role".into()],
+                ..NamesSection::default()
+            },
+            ..RedactSection::default()
+        });
+        let title = serde_json::json!({
+            "model": "grok-4.7",
+            "store": false,
+            "temperature": 1,
+            "max_output_tokens": 100,
+            "stream": true,
+            "prompt_cache_key": "synthetic-conv",
+            "stream_tool_calls": true,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "system",
+                    "content": "Generate a short session title."
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": "<user_query>\nSummarize the widget.\n</user_query> key AKIAIOSFODNN7EXAMPLE"
+                }
+            ],
+            "tools": [{
+                "type": "function",
+                "name": "session_title",
+                "description": "Generate the session title",
+                "parameters": {
+                    "type": "object",
+                    "required": ["session_title"],
+                    "properties": {
+                        "session_title": {"type": "string", "description": "A short title"}
+                    },
+                    "additionalProperties": false
+                }
+            }],
+            "tool_choice": {"type": "function", "name": "session_title"}
+        });
+        let chat = serde_json::json!({
+            "model": "grok-4.7",
+            "input": [
+                {"type": "message", "role": "system", "content": "You are a coding agent."},
+                {
+                    "type": "message",
+                    "role": "user",
+                    "phase": "final_answer",
+                    "content": [
+                        {"type": "input_text", "text": "Look at the widget. key AKIAIOSFODNN7EXAMPLE"},
+                        {"type": "input_text", "text": "second part"}
+                    ]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "r_synthetic",
+                    "summary": [{"type": "summary_text", "text": "think"}],
+                    "content": [{"type": "reasoning_text", "text": "raw thought"}],
+                    "encrypted_content": "enc-synthetic"
+                },
+                {"type": "message", "role": "assistant", "content": "hi"},
+                {
+                    "type": "function_call",
+                    "call_id": "call_synthetic",
+                    "name": "run_terminal_command",
+                    "arguments": "{\"cmd\":\"echo hi\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_synthetic",
+                    "output": "hi"
+                }
+            ]
+        });
+        for (label, body) in [("title", title), ("chat", chat)] {
+            let raw = serde_json::to_vec(&body).unwrap();
+            let (out, _) = engine.redact_bytes(&raw).unwrap();
+            let value: Value = serde_json::from_slice(&out).unwrap();
+            let rendered = String::from_utf8(out).unwrap();
+            assert!(
+                !rendered.contains("AKIAIOSFODNN7EXAMPLE"),
+                "{label}: {rendered}"
+            );
+            let items = value["input"].as_array().unwrap();
+            let first = items[0].as_object().unwrap();
+            assert_eq!(
+                first.get("type").and_then(Value::as_str),
+                Some("message"),
+                "{label}"
+            );
+            assert_eq!(
+                first.get("role").and_then(Value::as_str),
+                Some("system"),
+                "{label}"
+            );
+            assert!(first.contains_key("content"), "{label}");
+            assert_fields_except_secrets(&body, &value);
+        }
+        let bare = br#"{"content":"hello only"}"#;
+        let (out, _) = engine.redact_bytes(bare).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert!(value.get("type").is_none(), "{value}");
+        assert!(value.get("role").is_none(), "{value}");
+        assert!(value.get("content").is_some());
+    }
+
+    #[test]
+    fn a_one_character_vault_literal_does_not_rename_type_or_role() {
+        let mut vault = Vault::ephemeral();
+        vault
+            .assign("e", Category::Secret, Some("short-literal".into()))
+            .unwrap();
+        let mut engine = Engine::new(
+            vault,
+            &RedactSection {
+                internal_domains: Vec::new(),
+                ..RedactSection::default()
+            },
+        )
+        .unwrap();
+        let body = br#"{"type":"sys","role":"sys","id":"ok","qty":"ok"}"#;
+        let (out, _) = engine.redact_bytes(body).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["type"], "sys");
+        assert_eq!(value["role"], "sys");
+        assert_eq!(value["id"], "ok");
+        assert_eq!(value["qty"], "ok");
+    }
+
+    fn assert_fields_except_secrets(before: &Value, after: &Value) {
+        match (before, after) {
+            (Value::Object(left), Value::Object(right)) => {
+                assert_eq!(left.len(), right.len(), "{left:?} vs {right:?}");
+                for (key, child) in left {
+                    let found = right
+                        .get(key)
+                        .unwrap_or_else(|| panic!("missing field {key} in {right:?}"));
+                    assert_fields_except_secrets(child, found);
+                }
+            }
+            (Value::Array(left), Value::Array(right)) => {
+                assert_eq!(left.len(), right.len());
+                for (left, right) in left.iter().zip(right.iter()) {
+                    assert_fields_except_secrets(left, right);
+                }
+            }
+            (Value::String(left), Value::String(right)) => {
+                if left.contains("AKIAIOSFODNN7EXAMPLE") {
+                    assert!(!right.contains("AKIA"), "{right}");
+                } else {
+                    assert_eq!(left, right);
+                }
+            }
+            _ => assert_eq!(before, after),
+        }
     }
 
     #[test]
