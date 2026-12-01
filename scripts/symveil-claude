@@ -1,25 +1,50 @@
 #!/bin/sh
-# Start Claude Code through a local SymVeil proxy.
+# Start Claude Code through a local SymVeil proxy on the claude.ai subscription.
 # Exits without starting the client when the proxy health check fails.
 # Does not print API keys or tokens.
 #
-# Sets ANTHROPIC_BASE_URL to the proxy origin (no /v1 suffix),
-# CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, and
-# ENABLE_CLAUDEAI_MCP_SERVERS=false, then passes --strict-mcp-config.
-# claude.ai MCP connectors talk to claude.ai directly unless those are set.
-# Remaining arguments are forwarded to claude.
+# Unsets ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN. In `claude -p` a set
+# API key is always used instead of the Pro/Max login. Confirm in /status:
+# Anthropic base URL is this proxy, and Login method names the claude.ai
+# account. An API key, Auth token, or apiKeyHelper line means it is not.
+#
+# Sets ANTHROPIC_BASE_URL to the proxy origin (no /v1 suffix). Claude Code
+# posts /v1/messages and /v1/messages/count_tokens there for the main turn,
+# subagents, compaction, and auxiliary calls such as titles and summaries.
+# The OAuth bearer is Authorization. anthropic-beta carries the OAuth
+# capability and must be forwarded unchanged.
+#
+# CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC also covers auto-updates,
+# telemetry, error reporting, and feature-flag fetches. The named variables
+# are set as well. claude.ai MCP connectors and the artifact publisher are
+# turned off. WebFetch's domain check still calls api.anthropic.com; the
+# smoke run disables that tool. Remaining arguments are forwarded to claude.
 #
 # SYMVEIL_HOST and SYMVEIL_PORT default to 127.0.0.1 and 8787.
 # SYMVEIL_PROXY sets the origin in one value and has no /v1 suffix.
 set -eu
+
+if [ -n "${CLAUDE_CODE_USE_BEDROCK:-}${CLAUDE_CODE_USE_VERTEX:-}${CLAUDE_CODE_USE_FOUNDRY:-}${CLAUDE_CODE_USE_ANTHROPIC_AWS:-}" ]; then
+  echo "symveil-claude: a cloud-provider switch is set. Unset CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_USE_VERTEX, CLAUDE_CODE_USE_FOUNDRY, and CLAUDE_CODE_USE_ANTHROPIC_AWS so the claude.ai subscription is used." >&2
+  exit 1
+fi
 
 script_dir=$(unset CDPATH; cd -- "$(dirname -- "$0")" && pwd) || exit 1
 # shellcheck source=scripts/symveil-common.sh
 . "${script_dir}/symveil-common.sh"
 symveil_prepare
 
+unset ANTHROPIC_API_KEY
+unset ANTHROPIC_AUTH_TOKEN
+unset CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
+
 export ANTHROPIC_BASE_URL="${symveil_proxy}"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export DISABLE_TELEMETRY=1
+export DISABLE_ERROR_REPORTING=1
+export DISABLE_AUTOUPDATER=1
 export ENABLE_CLAUDEAI_MCP_SERVERS=false
+export CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1
+export CLAUDE_CODE_DISABLE_ARTIFACT=1
 
 exec claude --strict-mcp-config "$@"

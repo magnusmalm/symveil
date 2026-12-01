@@ -1,0 +1,16 @@
+# Starts the smoke service when the claude binary changes.
+# PathChanged is the binary from `command -v claude`. The default below is the
+# user-local install path; edit it before enabling.
+#   cp contrib/symveil-claude-smoke.path ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now symveil-claude-smoke.path
+
+[Unit]
+Description=Watch the claude binary and run the SymVeil smoke
+
+[Path]
+PathChanged=%h/.local/bin/claude
+Unit=symveil-claude-smoke.service
+
+[Install]
+WantedBy=default.target

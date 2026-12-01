@@ -125,11 +125,11 @@ export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 ```
 
-`ANTHROPIC_BASE_URL` has no `/v1` suffix; the Anthropic SDK appends `/v1/messages` itself. OpenAI-compatible clients, including Chat Completions and the Responses API, use the `/v1` base. The `Authorization` and `x-api-key` headers are forwarded and are not logged.
+`ANTHROPIC_BASE_URL` has no `/v1` suffix; Claude Code appends `/v1/messages` and `/v1/messages/count_tokens` itself, including `?beta=true` on inference. OpenAI-compatible clients, including Chat Completions and the Responses API, use the `/v1` base. `Authorization`, `x-api-key`, `anthropic-beta`, and `anthropic-version` are forwarded as opaque bytes and are not logged. A streamed `text/event-stream` reply is restored as it arrives. `HEAD /api/hello` is not a `/v1` path, so the proxy answers 404; Claude Code treats that probe as optional.
 
 | Client path | Upstream |
 | --- | --- |
-| `POST /v1/messages` | `https://api.anthropic.com` |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | `https://api.anthropic.com` |
 | `POST /v1/chat/completions`, `POST /v1/responses`, other `/v1/*` | `https://api.openai.com` |
 
 Override the upstream origin with `--openai-base` or `--anthropic-base` (no trailing `/v1`). `GET /health` returns `{"status":"ok"}`.
@@ -146,9 +146,11 @@ scripts/symveil-grok -p "Explain this repo."
 SYMVEIL_PORT=8790 scripts/symveil-claude
 ```
 
-`scripts/symveil-claude` sets `ANTHROPIC_BASE_URL` to that origin, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and `ENABLE_CLAUDEAI_MCP_SERVERS=false`, and it passes `--strict-mcp-config`. Extra arguments are forwarded to `claude`.
+`scripts/symveil-claude` is the subscription launch path for the real project. It unsets `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` for that process, so a shell key cannot replace the claude.ai login. In `claude -p`, a set `ANTHROPIC_API_KEY` is always used. It sets `ANTHROPIC_BASE_URL` to the proxy origin with no `/v1` suffix, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, `DISABLE_AUTOUPDATER=1`, `ENABLE_CLAUDEAI_MCP_SERVERS=false`, `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1`, and `CLAUDE_CODE_DISABLE_ARTIFACT=1`. It passes `--strict-mcp-config`. Extra arguments are forwarded to `claude`. It does not print the login or a key. A set `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, or `CLAUDE_CODE_USE_ANTHROPIC_AWS` makes the script exit before starting Claude Code.
 
-Claude Code can also load claude.ai MCP connectors. Those calls go to claude.ai and bypass SymVeil. The script turns the connectors off. Leaving one enabled sends that traffic around the proxy.
+Confirm the billing source inside Claude Code with `/status`. The Status tab should show `Anthropic base URL` as the proxy, and `Login method` as the claude.ai account. A line naming `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or an `apiKeyHelper` means the subscription is not the credential. An `apiKeyHelper` in settings is not cleared by the script.
+
+Unified Grok 2.0.6 is not this path. Its subscription model calls do not go through the local proxy. See [Grok Build](#grok-build).
 
 `scripts/symveil-grok` is the launch path. On a non-unified grok it sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/v1`, `GROK_MODELS_LIST_URL` to `<origin>/v1/models`, and `GROK_REQUEST_COMPRESSION=0`. It does not set `XAI_API_KEY`. Extra arguments are forwarded to `grok`. Compression stays off in the client so a coding the proxy does not know is not sent. The proxy still accepts `zstd`, `gzip`, `deflate`, and `br` when a request uses them. See [Compressed bodies](#compressed-bodies).
 
@@ -167,6 +169,48 @@ The upstream request is the redacted plaintext. `Content-Encoding` is removed an
 `identity`, a missing header, and an empty body stay as they are. Any other coding, more than one coding, a parameter on the coding, a decode error, or a decoded body over 32 MiB is refused. Nothing is sent upstream. The client gets HTTP 415 (unsupported or stacked coding), 400 (decode error), or 413 (over the cap). The body is a SymVeil error (`type` is `symveil_error`). The audit log gets one `refuse` line with the reason, the status, and a short coding token. It does not get the body.
 
 `Accept-Encoding` is not forwarded, and the HTTP client is built without transparent gzip, brotli, or zstd. A normal upstream reply is uncompressed, and placeholders in that plaintext are restored, including a streamed server-sent event. If a response still carries a `Content-Encoding` other than `identity` (including a coding this proxy knows how to decode, more than one coding, or a header that is not text), SymVeil returns 502 and does not forward the body. Compressed SSE and JSON are not decompressed on the way back: placeholders inside those bytes would stay placeholders. The closed failure is to drop the body. The audit line uses `"refusal":"compressed-response"`.
+
+## Claude Code
+
+Checked against the current Claude Code docs (gateway compatibility, environment variables, authentication, and network configuration), not against a logged-in binary. With `ANTHROPIC_BASE_URL` set and no gateway credential (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or `apiKeyHelper`), a saved claude.ai login stays the credential. Model requests go to that base URL with `Authorization: Bearer` holding the OAuth token. `anthropic-beta` includes the OAuth capability the upstream requires; stripping it fails those requests with 401. `anthropic-version` is `2023-06-01`.
+
+Those requests are the main turn, a subagent turn (`x-claude-code-agent-id`), compaction (`x-claude-code-request-class: compaction`), and auxiliary calls such as session titles, classifiers, and summaries (`auxiliary`). On a subscription login the background model is the main model. The Haiku background default applies when an Anthropic Console key is the credential, which this launcher unsets. `POST /v1/messages/count_tokens` uses the same base. If that path is absent, Claude Code estimates tokens locally. Gateway model discovery (`GET /v1/models`) is off unless `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` is set. The launcher unsets it, because this proxy would send `/v1/models` to the OpenAI upstream.
+
+The proxy copies those headers and the OAuth `anthropic-beta` value unchanged. It does not log them. Streaming responses with `Content-Type: text/event-stream` are read event by event and placeholders are restored.
+
+Traffic that does not follow `ANTHROPIC_BASE_URL`:
+
+| What | Where it goes | How the launcher stops it |
+| --- | --- | --- |
+| Auto-updates, release notes, PR status checks | Anthropic download and status hosts | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1`. `claude update` still works. `DISABLE_UPDATES=1` blocks that too |
+| Telemetry, including Statsig-style feature flags | `api.anthropic.com` and Datadog intake | the nonessential switch and `DISABLE_TELEMETRY=1`. Any non-empty value, including `0`, opts out |
+| Error reporting | Datadog browser intake, on by default for a direct Pro/Max/Ultra login | the nonessential switch and `DISABLE_ERROR_REPORTING=1` |
+| claude.ai MCP connectors | `mcp-proxy.anthropic.com` | `ENABLE_CLAUDEAI_MCP_SERVERS=false` and `--strict-mcp-config` |
+| Official plugin marketplace auto-install | the marketplace host | `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1`. The nonessential switch does not cover this |
+| Artifact publishing | claude.ai | `CLAUDE_CODE_DISABLE_ARTIFACT=1` |
+| Fast-mode availability check | `api.anthropic.com`, not the base URL | the nonessential switch |
+| WebFetch domain safety check | `api.anthropic.com` | not covered by the nonessential switch. Set `skipWebFetchPreflight: true` in settings, or `CLAUDE_CODE_DISABLE_WEB_FETCH=1` to remove the tool. The smoke run passes `--tools ""` |
+| WebSearch | the model call still posts to the base URL; Anthropic runs the search | the smoke run disables tools. A real session that allows WebSearch sends the prompt through the proxy and the search runs at Anthropic |
+| Other MCP servers you configure | that server's URL | `--strict-mcp-config` skips configured servers unless you pass `--mcp-config` |
+| OAuth refresh and sign-in | `platform.claude.com`, `claude.com`, `claude.ai` | not model traffic. The launcher does not intercept it |
+| Remote Control | disabled when the base URL is not `api.anthropic.com` | nothing to set |
+
+`scripts/claude-smoke.sh` is synthetic and local. Run it from a directory that is not a git checkout. It makes its own temp directory, records `claude --version`, and runs `claude -p` with an empty `--tools` list, `--disallowed-tools mcp__*`, `--permission-mode dontAsk`, `--permission-prompts none`, and `--max-turns 1`. It does not pass `--dangerously-skip-permissions` or `--bare` (`--bare` does not read the OAuth login). Stdin is `/dev/null`. The limit is 120 seconds (`CLAUDE_SMOKE_TIMEOUT`). `symveil-capture` sits in front of `https://api.anthropic.com`. A model call is HTTP 200 on `POST /v1/messages`. Zero `/v1/` requests exit with `claude did not use the proxy`. On failure it keeps filtered logs in `$XDG_STATE_HOME/symveil/claude-smoke-last/` (or `~/.local/state/symveil/claude-smoke-last/`), including `claude.version`, `claude.status`, and `claude.out`. `symveil-capture` is not built by this tree.
+
+```bash
+cd /tmp
+/path/to/symveil/scripts/claude-smoke.sh
+```
+
+`contrib/claude-smoke-notify.sh` appends `pass` or `fail exit=N` to `$XDG_STATE_HOME/symveil/claude-smoke.log`. `contrib/symveil-claude-smoke.path` starts that when the claude binary changes, and `contrib/symveil-claude-smoke.timer` starts it weekly. Both are user units. Nothing in CI enables them. Edit `PathChanged` to the path from `command -v claude`, substitute `@ROOT@` in the service file, then `systemctl --user enable --now` the path unit and the timer.
+
+```bash
+./target/release/symveil proxy --port 8787 \
+  --anthropic-base https://api.anthropic.com
+scripts/symveil-claude
+```
+
+SymVeil redacts traffic that goes through the proxy. The agent can still read files and run tools on the machine.
 
 ## Grok Build
 
@@ -263,7 +307,7 @@ cd /tmp
 /path/to/symveil/scripts/grok-smoke.sh --api
 ```
 
-`contrib/grok-smoke-notify.sh` appends `pass` or `fail exit=N` to `$XDG_STATE_HOME/symveil/grok-smoke.log` (or `~/.local/state/symveil/`) and calls `notify-send` on failure. The log line has no reply and no token. `contrib/symveil-grok-smoke.path` starts that when the grok binary changes, and `contrib/symveil-grok-smoke.timer` starts it weekly. Both are user units. Nothing in CI enables them. Edit `PathChanged` to the path from `command -v grok`, substitute `@ROOT@` in the service file, then `systemctl --user enable --now` the path unit and the timer.
+`contrib/grok-smoke-notify.sh` appends `pass` or `fail exit=N` to `$XDG_STATE_HOME/symveil/grok-smoke.log` (or `~/.local/state/symveil/`) and calls `notify-send` on failure. The log line has no reply and no token. `contrib/symveil-grok-smoke.path` starts that when the grok binary changes, and `contrib/symveil-grok-smoke.timer` starts it weekly. The Claude units are `contrib/symveil-claude-smoke.path` and `contrib/symveil-claude-smoke.timer`, watching the claude binary and appending to `claude-smoke.log`. All of them are user units. Nothing in CI enables them. Edit `PathChanged` to the path from `command -v grok` or `command -v claude`, substitute `@ROOT@` in the service file, then `systemctl --user enable --now` the path unit and the timer.
 
 ## Configuration
 
@@ -400,7 +444,7 @@ Point the proxy at a non-default file with `learned = "learned.toml"` under `[re
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-shellcheck -s sh -x scripts/symveil-claude scripts/symveil-grok scripts/symveil-common.sh scripts/grok-smoke.sh contrib/grok-smoke-notify.sh
+shellcheck -s sh -x scripts/symveil-claude scripts/symveil-grok scripts/symveil-common.sh scripts/grok-smoke.sh scripts/claude-smoke.sh contrib/grok-smoke-notify.sh contrib/claude-smoke-notify.sh
 make leak-test
 make leak-streak
 ```

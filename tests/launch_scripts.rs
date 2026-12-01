@@ -145,7 +145,7 @@ fn assert_no_token(captured: &Captured) {
 fn install_fakes(dir: &Path) {
     write_exe(
         &dir.join("claude"),
-        "#!/bin/sh\nset -eu\nout=${CAPTURE:?}\nmkdir -p \"${out}\"\nprintf '%s\\n' \"$@\" > \"${out}/args\"\nprintf '%s\\n' \"${ANTHROPIC_BASE_URL:-}\" > \"${out}/anthropic_base\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}\" > \"${out}/traffic\"\nprintf '%s\\n' \"${ENABLE_CLAUDEAI_MCP_SERVERS:-}\" > \"${out}/mcp\"\n",
+        "#!/bin/sh\nset -eu\nout=${CAPTURE:?}\nmkdir -p \"${out}\"\nprintf '%s\\n' \"$@\" > \"${out}/args\"\nprintf '%s\\n' \"${ANTHROPIC_BASE_URL:-}\" > \"${out}/anthropic_base\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}\" > \"${out}/traffic\"\nprintf '%s\\n' \"${ENABLE_CLAUDEAI_MCP_SERVERS:-}\" > \"${out}/mcp\"\nprintf '%s\\n' \"${DISABLE_TELEMETRY:-}\" > \"${out}/telemetry\"\nprintf '%s\\n' \"${DISABLE_ERROR_REPORTING:-}\" > \"${out}/errors\"\nprintf '%s\\n' \"${DISABLE_AUTOUPDATER:-}\" > \"${out}/updater\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL:-}\" > \"${out}/marketplace\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_ARTIFACT:-}\" > \"${out}/artifact\"\nif [ -n \"${ANTHROPIC_API_KEY+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/api_key\"\nif [ -n \"${ANTHROPIC_AUTH_TOKEN+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/auth_token\"\nif [ -n \"${CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/discovery\"\n",
     );
     write_exe(
         &dir.join("grok"),
@@ -164,7 +164,9 @@ fn shellcheck_launch_scripts() {
             "scripts/symveil-grok",
             "scripts/symveil-common.sh",
             "scripts/grok-smoke.sh",
+            "scripts/claude-smoke.sh",
             "contrib/grok-smoke-notify.sh",
+            "contrib/claude-smoke-notify.sh",
         ])
         .current_dir(repo())
         .status()
@@ -201,6 +203,64 @@ fn claude_script_points_at_the_proxy_and_forwards_args() {
         std::fs::read_to_string(dir.join("args")).unwrap(),
         "--strict-mcp-config\n--print\nhello world\n"
     );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("telemetry")).unwrap(),
+        "1\n"
+    );
+    assert_eq!(std::fs::read_to_string(dir.join("errors")).unwrap(), "1\n");
+    assert_eq!(std::fs::read_to_string(dir.join("updater")).unwrap(), "1\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("marketplace")).unwrap(),
+        "1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("artifact")).unwrap(),
+        "1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("api_key")).unwrap(),
+        "unset\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("auth_token")).unwrap(),
+        "unset\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("discovery")).unwrap(),
+        "unset\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_script_refuses_a_cloud_provider_switch() {
+    let dir = temp_dir("launch-claude-provider");
+    write_exe(
+        &dir.join("claude"),
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' started > \"${CAPTURE:?}/started\"\n",
+    );
+    let health = spawn_health(r#"{"status":"ok"}"#);
+    let origin = format!("http://127.0.0.1:{}", health.port);
+    let mut cmd = Command::new(repo().join("scripts/symveil-claude"));
+    cmd.args(["-p", "hello"])
+        .current_dir(repo())
+        .env("CAPTURE", &dir)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("SYMVEIL_PROXY", &origin)
+        .env("CLAUDE_CODE_USE_BEDROCK", "1")
+        .env_remove("ANTHROPIC_API_KEY");
+    let output = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("cloud-provider switch"), "{stderr}");
+    assert!(!dir.join("started").exists(), "claude started on Bedrock");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -937,6 +997,234 @@ printf '%s\n' "$@" > "${out}/args"
         "-p\nExplain this repo.\n"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_smoke_refuses_a_git_repo_and_a_caller_path() {
+    let dir = temp_dir("claude-smoke-refuse");
+    write_exe(
+        &dir.join("claude"),
+        "#!/bin/sh\nprintf '%s\\n' ran > \"${CAPTURE:?}/ran\"\n",
+    );
+    let path = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let repo_run = Command::new("scripts/claude-smoke.sh")
+        .current_dir(repo())
+        .env("PATH", &path)
+        .env("CAPTURE", &dir)
+        .output()
+        .unwrap();
+    assert!(!repo_run.status.success());
+    let err = String::from_utf8_lossy(&repo_run.stderr);
+    assert!(
+        err.contains("refusing to run inside a git repository"),
+        "{err}"
+    );
+    assert!(!dir.join("ran").exists(), "claude started inside the repo");
+
+    let outside = temp_dir("claude-smoke-outside");
+    let path_run = Command::new(repo().join("scripts/claude-smoke.sh"))
+        .current_dir(&outside)
+        .env("PATH", &path)
+        .env("CAPTURE", &dir)
+        .arg(outside.display().to_string())
+        .output()
+        .unwrap();
+    assert!(!path_run.status.success());
+    let err = String::from_utf8_lossy(&path_run.stderr);
+    assert!(
+        err.contains("refusing to run outside its temp dir"),
+        "{err}"
+    );
+    assert!(
+        !dir.join("ran").exists(),
+        "claude started for a caller path"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn claude_smoke_times_out_and_keeps_a_filtered_log() {
+    let home = temp_dir("claude-timeout-home");
+    let state = temp_dir("claude-timeout-state");
+    let bin = temp_dir("claude-timeout-bin");
+    write_exe(&bin.join("timeout"), "#!/bin/sh\nexit 1\n");
+    write_exe(
+        &bin.join("claude"),
+        "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then printf '%s\\n' 'claude 2.1.0 (test)'; exit 0; fi\necho 'Authorization: Bearer synthetic-session-7f3a' >&2\nsleep 300\n",
+    );
+    write_exe(
+        &bin.join("symveil-capture"),
+        "#!/bin/sh\necho 'listening http://127.0.0.1:9'\necho 'Cookie: synthetic-session=7f3a' >&2\nsleep 300\n",
+    );
+    let outside = temp_dir("claude-timeout-cwd");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = Command::new(repo().join("scripts/claude-smoke.sh"));
+    cmd.current_dir(&outside)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &state)
+        .env("PATH", &path)
+        .env("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil"))
+        .env("SYMVEIL_CAPTURE", bin.join("symveil-capture"))
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("CLAUDE_SMOKE_TIMEOUT", "2");
+    let run = smoke_wait(&mut cmd, Duration::from_secs(20));
+    assert!(!run.status.success(), "{}", run.stderr);
+    assert!(run.stderr.contains("timed out"), "{}", run.stderr);
+    assert!(run.stderr.contains("running claude"), "{}", run.stderr);
+    assert!(
+        !run.stderr.contains("synthetic-session-7f3a"),
+        "{}",
+        run.stderr
+    );
+    let kept = state.join("symveil/claude-smoke-last/claude.err");
+    let kept_text = std::fs::read_to_string(&kept).unwrap_or_default();
+    assert!(!kept_text.contains("synthetic-session-7f3a"), "{kept_text}");
+    let version =
+        std::fs::read_to_string(state.join("symveil/claude-smoke-last/claude.version")).unwrap();
+    assert!(version.contains("claude 2.1.0 (test)"), "{version}");
+    let status_text =
+        std::fs::read_to_string(state.join("symveil/claude-smoke-last/claude.status")).unwrap();
+    assert_eq!(status_text, "124\n", "{status_text}");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn claude_smoke_counts_messages_and_rejects_a_bypass() {
+    let home = temp_dir("claude-ok-home");
+    let bin = temp_dir("claude-ok-bin");
+    let args = bin.join("args");
+    let api_key = bin.join("api-key");
+    let auth_token = bin.join("auth-token");
+    let base_file = bin.join("base");
+    write_exe(&bin.join("symveil-capture"), SMOKE_CAPTURE);
+    write_exe(
+        &bin.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+if [ "${{1:-}}" = "--version" ]; then printf '%s\n' 'claude 2.1.0 (test)'; exit 0; fi
+printf '%s\n' "$@" > "{args}"
+if [ -n "${{ANTHROPIC_API_KEY+x}}" ]; then printf '%s\n' set; else printf '%s\n' unset; fi > "{api}"
+if [ -n "${{ANTHROPIC_AUTH_TOKEN+x}}" ]; then printf '%s\n' set; else printf '%s\n' unset; fi > "{auth}"
+base=${{ANTHROPIC_BASE_URL:?}}
+printf '%s\n' "$base" > "{base}"
+curl -sS -o /dev/null --max-time 5 -X POST "$base/v1/messages" \
+  -H "Authorization: Bearer synthetic-session-7f3a" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "anthropic-beta: oauth-synthetic" \
+  -H "Content-Type: application/json" \
+  --data '{{"messages":[{{"role":"user","content":"AKIAIOSFODNN7EXAMPLE ghp_cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1"}}]}}'
+printf '%s\n' ok
+"#,
+            args = args.display(),
+            api = api_key.display(),
+            auth = auth_token.display(),
+            base = base_file.display(),
+        ),
+    );
+    let outside = temp_dir("claude-ok-cwd");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = Command::new(repo().join("scripts/claude-smoke.sh"));
+    cmd.current_dir(&outside)
+        .env("HOME", &home)
+        .env("PATH", &path)
+        .env("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil"))
+        .env("SYMVEIL_CAPTURE", bin.join("symveil-capture"))
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("ANTHROPIC_API_KEY", TOKEN)
+        .env("ANTHROPIC_AUTH_TOKEN", TOKEN)
+        .env("CLAUDE_SMOKE_TIMEOUT", "30");
+    let run = smoke_wait(&mut cmd, Duration::from_secs(40));
+    assert!(
+        run.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(run.stderr.contains("running claude"), "{}", run.stderr);
+    assert!(run.stderr.contains("scan"), "{}", run.stderr);
+    assert!(run.stdout.contains("value 1: masked"), "{}", run.stdout);
+    assert!(run.stdout.contains("value 2: masked"), "{}", run.stdout);
+    assert!(!run.stdout.contains("AKIA"), "{}", run.stdout);
+    assert!(!run.stdout.contains("ghp_"), "{}", run.stdout);
+    assert!(!run.stderr.contains(TOKEN), "{}", run.stderr);
+    assert!(!run.stdout.contains(TOKEN), "{}", run.stdout);
+    assert_eq!(std::fs::read_to_string(&api_key).unwrap(), "unset\n");
+    assert_eq!(std::fs::read_to_string(&auth_token).unwrap(), "unset\n");
+    let base = std::fs::read_to_string(&base_file).unwrap();
+    assert!(base.starts_with("http://127.0.0.1:"), "{base}");
+    assert!(!base.contains("api.anthropic.com"), "{base}");
+    let recorded = std::fs::read_to_string(&args).unwrap();
+    assert!(recorded.contains("--strict-mcp-config"), "{recorded}");
+    assert!(recorded.contains("--tools"), "{recorded}");
+    assert!(recorded.contains("dontAsk"), "{recorded}");
+    assert!(recorded.contains("--max-turns"), "{recorded}");
+    assert!(
+        !recorded.contains("dangerously-skip-permissions"),
+        "{recorded}"
+    );
+    assert!(!recorded.contains("--bare"), "{recorded}");
+
+    write_exe(
+        &bin.join("claude"),
+        "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then printf '%s\\n' 'claude 2.1.0 (test)'; exit 0; fi\necho 'Authorization: Bearer synthetic-session-7f3a' >&2\nprintf '%s\\n' ok\nprintf '%s\\n' 'Authorization: Bearer synthetic-session-7f3a'\n",
+    );
+    let state = temp_dir("claude-bypass-state");
+    let mut bypass = Command::new(repo().join("scripts/claude-smoke.sh"));
+    bypass
+        .current_dir(&outside)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &state)
+        .env("PATH", &path)
+        .env("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil"))
+        .env("SYMVEIL_CAPTURE", bin.join("symveil-capture"))
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("CLAUDE_SMOKE_TIMEOUT", "30");
+    let missed = smoke_wait(&mut bypass, Duration::from_secs(40));
+    assert!(!missed.status.success(), "{}", missed.stderr);
+    assert!(
+        missed.stderr.contains("claude did not use the proxy"),
+        "{}",
+        missed.stderr
+    );
+    assert!(
+        !missed.stderr.contains("synthetic-session-7f3a"),
+        "{}",
+        missed.stderr
+    );
+    let kept = std::fs::read_to_string(state.join("symveil/claude-smoke-last/claude.err"))
+        .unwrap_or_default();
+    assert!(!kept.contains("synthetic-session-7f3a"), "{kept}");
+    let reply =
+        std::fs::read_to_string(state.join("symveil/claude-smoke-last/claude.out")).unwrap();
+    assert!(reply.contains("ok"), "{reply}");
+    assert!(!reply.contains("synthetic-session-7f3a"), "{reply}");
+    assert!(!reply.contains("Authorization"), "{reply}");
+    let status_text =
+        std::fs::read_to_string(state.join("symveil/claude-smoke-last/claude.status")).unwrap();
+    assert_eq!(status_text, "0\n", "{status_text}");
+    let version =
+        std::fs::read_to_string(state.join("symveil/claude-smoke-last/claude.version")).unwrap();
+    assert!(version.contains("claude 2.1.0 (test)"), "{version}");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&outside);
+    let _ = std::fs::remove_dir_all(&state);
 }
 
 const SMOKE_CAPTURE: &str = r#"#!/usr/bin/env python3

@@ -467,8 +467,10 @@ fn forward_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
     for (name, value) in headers.iter() {
         // Content-Encoding described the client body. The buffer we send is
         // the redacted plaintext, and reqwest sets Content-Length from it.
-        // Authorization, Cookie, x-api-key, and x-grok-* are copied as opaque
-        // bytes. Their values are not logged, stored, or printed.
+        // Authorization, Cookie, x-api-key, x-grok-*, anthropic-beta, and
+        // anthropic-version are copied as opaque bytes. Their values are not
+        // logged, stored, or printed. A claude.ai login puts the OAuth bearer
+        // in Authorization and an OAuth capability in anthropic-beta.
         if is_hop(name.as_str()) || name.as_str().eq_ignore_ascii_case("content-encoding") {
             continue;
         }

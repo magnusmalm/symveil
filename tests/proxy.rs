@@ -33,6 +33,8 @@ struct Recorded {
     cookie: Option<String>,
     grok_session: Option<String>,
     api_key: Option<String>,
+    anthropic_beta: Option<String>,
+    anthropic_version: Option<String>,
     accept_encoding: Option<String>,
     content_encoding: Option<String>,
     content_length: Option<String>,
@@ -168,6 +170,36 @@ async fn messages_and_responses_go_to_the_right_upstream() {
         assert_eq!(anthropic_seen[0].path, "/v1/messages");
         assert_eq!(anthropic_seen[0].api_key.as_deref(), Some("sk-ant-test"));
         assert!(!String::from_utf8_lossy(&anthropic_seen[0].body).contains("AKIA"));
+    }
+
+    let counted = client
+        .post(format!("{proxy}/v1/messages/count_tokens?beta=true"))
+        .header("authorization", "Bearer synthetic-oauth")
+        .header("anthropic-beta", "oauth-synthetic")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-test","messages":[{"role":"user","content":"count"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(counted.status(), 200);
+    {
+        let anthropic_seen = anthropic_hits.lock().unwrap();
+        assert_eq!(anthropic_seen.len(), 2);
+        assert_eq!(anthropic_seen[1].path, "/v1/messages/count_tokens");
+        assert_eq!(
+            anthropic_seen[1].authorization.as_deref(),
+            Some("Bearer synthetic-oauth")
+        );
+        assert_eq!(
+            anthropic_seen[1].anthropic_beta.as_deref(),
+            Some("oauth-synthetic")
+        );
+        assert_eq!(
+            anthropic_seen[1].anthropic_version.as_deref(),
+            Some("2023-06-01")
+        );
+        assert!(anthropic_seen[1].api_key.is_none());
     }
 
     let responses = client
@@ -832,6 +864,8 @@ async fn mock_handler(State(state): State<MockState>, req: Request<Body>) -> Res
             cookie: header_string(&headers, "cookie"),
             grok_session: header_string(&headers, "x-grok-session-id"),
             api_key: header_string(&headers, "x-api-key"),
+            anthropic_beta: header_string(&headers, "anthropic-beta"),
+            anthropic_version: header_string(&headers, "anthropic-version"),
             accept_encoding: header_string(&headers, "accept-encoding"),
             content_encoding: header_string(&headers, "content-encoding"),
             content_length: header_string(&headers, "content-length"),

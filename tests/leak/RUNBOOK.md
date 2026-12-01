@@ -44,7 +44,7 @@ Grok Build sends `content-encoding: zstd` unless `GROK_REQUEST_COMPRESSION=0`. S
 
 ## 2. Claude Code
 
-`scripts/symveil-claude` checks `GET /health` and exits without starting Claude Code when the proxy is down. It sets `ANTHROPIC_BASE_URL` to the proxy origin with no `/v1` suffix, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and `ENABLE_CLAUDEAI_MCP_SERVERS=false`, and it passes `--strict-mcp-config`. The default origin is `http://127.0.0.1:8787`. `SYMVEIL_PORT`, `SYMVEIL_HOST`, and `SYMVEIL_PROXY` change it. `SYMVEIL_PROXY` is the origin, with no `/v1` suffix. The script does not print API keys or tokens.
+`scripts/symveil-claude` checks `GET /health` and exits without starting Claude Code when the proxy is down. It unsets `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` so the claude.ai subscription login is the credential, sets `ANTHROPIC_BASE_URL` to the proxy origin with no `/v1` suffix, turns off nonessential traffic, telemetry, error reporting, auto-updates, claude.ai MCP connectors, and artifact publishing, and passes `--strict-mcp-config`. The default origin is `http://127.0.0.1:8787`. `SYMVEIL_PORT`, `SYMVEIL_HOST`, and `SYMVEIL_PROXY` change it. `SYMVEIL_PROXY` is the origin, with no `/v1` suffix. The script does not print API keys or tokens. In Claude Code, `/status` should show that base URL and a claude.ai login method, not an API key line.
 
 ```bash
 scripts/symveil-claude
@@ -62,7 +62,7 @@ Claude Code sends the machine hostname and home-directory paths. This build mask
 
 Run Claude Code in the synthetic directory on your subscription. Ask it to read `configs/fan.env`, `firmware/tundrahorn_fan.c`, and `logs/boot.log`. Also ask it to read `assets/badge.png` and `docs/manual.pdf`. Those two are sent as image and document blocks, not as text. With the default `[binary]` mode the mock should show a `[symveil: image withheld, N bytes]` note (and the same shape for a document) and should not show the file bytes. `mode = "pass"` forwards that block unchanged.
 
-This repository was not run against Claude Code. Subscription traffic may ignore `ANTHROPIC_BASE_URL` and talk to another host. The mock is how you see that. Only after the mock shows redacted bodies should you restart the proxy with `--anthropic-base https://api.anthropic.com`, still on the synthetic repo, and repeat the same prompts. Do not switch the workspace to real source.
+Current Claude Code docs say model calls, including subagents, compaction, titles, and summaries, follow `ANTHROPIC_BASE_URL` when no API key is set. Telemetry, error reporting, updates, the WebFetch domain check, claude.ai MCP, and OAuth refresh do not. The README lists the switches. This repository was not run against a logged-in Claude Code. The mock is how you see a bypass. Only after the mock shows redacted bodies should you restart the proxy with `--anthropic-base https://api.anthropic.com`, still on the synthetic repo, and repeat the same prompts. Do not switch the workspace to real source.
 
 ## 3. Grok Build
 
