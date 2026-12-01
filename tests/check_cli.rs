@@ -984,8 +984,10 @@ fn proxy_startup_prints_a_short_summary_without_terms() {
     set_mode(&learned, 0o600);
     write_config(&repo, &with_learned(&clean_body(port), &learned));
 
+    let state = tmp.path.join("state");
     let mut child = command(&tmp.home())
         .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("SYMVEIL_STATE", &state)
         .args(["proxy", "--repo", repo.to_str().unwrap(), "--port", "0"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

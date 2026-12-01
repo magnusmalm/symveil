@@ -656,9 +656,14 @@ fn proxy_log_line_matches_the_smoke_grep() {
     let out_path = dir.join("proxy.out");
     let err = std::fs::File::create(&err_path).unwrap();
     let out = std::fs::File::create(&out_path).unwrap();
+    let state = dir.with_file_name(format!(
+        "{}-state",
+        dir.file_name().unwrap().to_string_lossy()
+    ));
     let mut child = Command::new(env!("CARGO_BIN_EXE_symveil"))
         .current_dir(&dir)
         .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("SYMVEIL_STATE", &state)
         .env("NO_COLOR", "1")
         .env("RUST_LOG", "symveil=info,symveil_core=info")
         .args([
@@ -710,6 +715,187 @@ fn proxy_log_line_matches_the_smoke_grep() {
         "request line leaked onto stderr:\n{stderr}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// `SYMVEIL_STATE` is outside the project. The vault and the audit log are
+/// created there, and the project does not gain a `.symveil` directory.
+#[test]
+fn proxy_writes_vault_and_audit_under_symveil_state() {
+    let project = temp_dir("state-project");
+    let state = temp_dir("state-dir");
+    // temp_dir creates the directory. Remove it so the proxy creates it and
+    // the mode assertion is the proxy's, not the test's.
+    std::fs::remove_dir_all(&state).unwrap();
+    let err_path = project.join("proxy.err");
+    let out_path = project.join("proxy.out");
+    let err = std::fs::File::create(&err_path).unwrap();
+    let out = std::fs::File::create(&out_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_symveil"))
+        .current_dir(&project)
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("SYMVEIL_STATE", &state)
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "symveil=info,symveil_core=info")
+        .args([
+            "proxy",
+            "--repo",
+            ".",
+            "--port",
+            "0",
+            "--openai-base",
+            "http://127.0.0.1:9",
+            "--anthropic-base",
+            "http://127.0.0.1:9",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err))
+        .spawn()
+        .unwrap();
+    let origin = wait_listen(&err_path);
+    let banner = wait_log(&err_path, "audit       ");
+    let vault = state.join("vault.json");
+    let audit = state.join("audit.jsonl");
+    assert!(
+        banner.contains(&format!(
+            "vault       0 entries ({}, encrypted at rest)",
+            vault.display()
+        )),
+        "{banner}"
+    );
+    assert!(
+        banner.contains(&format!("audit       {}", audit.display())),
+        "{banner}"
+    );
+    assert!(
+        audit.is_file(),
+        "audit log was not created in the state directory"
+    );
+    assert!(!project.join(".symveil").exists());
+    let ready = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < ready {
+        if std::net::TcpStream::connect(origin.trim_start_matches("http://")).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    http_post(
+        &origin,
+        "/v1/chat/completions",
+        r#"{"model":"gpt-test","messages":[{"role":"user","content":"token AKIAIOSFODNN7EXAMPLE"}]}"#,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !vault.is_file() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        vault.is_file(),
+        "vault was not created in the state directory"
+    );
+    assert!(state.join("vault.key").is_file());
+    assert!(!project.join(".symveil").exists());
+    let project_dump = read_tree(&project);
+    assert!(
+        !project_dump
+            .windows(b"AKIAIOSFODNN7EXAMPLE".len())
+            .any(|w| w == b"AKIAIOSFODNN7EXAMPLE"),
+        "project tree contains the example key"
+    );
+    let audit_bytes = std::fs::read(&audit).unwrap();
+    assert!(
+        !audit_bytes
+            .windows(b"AKIAIOSFODNN7EXAMPLE".len())
+            .any(|w| w == b"AKIAIOSFODNN7EXAMPLE"),
+        "audit log contains the example key"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn proxy_refuses_a_vault_inside_the_working_directory() {
+    let project = temp_dir("guard-project");
+    let err_path = project.join("proxy.err");
+    let err = std::fs::File::create(&err_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_symveil"))
+        .current_dir(&project)
+        .env_remove("SYMVEIL_STATE")
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .args(["proxy", "--repo", ".", "--port", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(err))
+        .spawn()
+        .unwrap();
+    let status = wait_exit(&mut child);
+    let stderr = std::fs::read_to_string(&err_path).unwrap();
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("refusing to start"), "{stderr}");
+    assert!(stderr.contains("working directory"), "{stderr}");
+    assert!(stderr.contains("SYMVEIL_STATE"), "{stderr}");
+    assert!(!project.join(".symveil").exists(), "{stderr}");
+
+    let inside = project.join("inside-state");
+    std::fs::create_dir(&inside).unwrap();
+    let err_path = project.join("inside.err");
+    let err = std::fs::File::create(&err_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_symveil"))
+        .current_dir(&project)
+        .env("SYMVEIL_STATE", &inside)
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .args(["proxy", "--repo", ".", "--port", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(err))
+        .spawn()
+        .unwrap();
+    let status = wait_exit(&mut child);
+    let stderr = std::fs::read_to_string(&err_path).unwrap();
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("refusing to start"), "{stderr}");
+    assert!(stderr.contains(&inside.display().to_string()), "{stderr}");
+    assert!(!inside.join("vault.json").exists(), "{stderr}");
+    assert!(!project.join(".symveil").exists(), "{stderr}");
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+fn read_tree(dir: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                out.extend_from_slice(&bytes);
+            }
+        }
+    }
+    out
+}
+
+fn wait_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("proxy stayed up");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn wait_log(log: &Path, needle: &str) -> String {
@@ -1518,6 +1704,24 @@ fn up_refuses_the_symveil_repository_and_the_state_directory() {
 }
 
 #[test]
+fn up_refuses_a_state_directory_inside_the_project() {
+    let project = temp_dir("up-inside-project");
+    let state = project.join("state");
+    std::fs::create_dir(&state).unwrap();
+    let captured = run_up(&project, &[], &[("SYMVEIL_STATE", state.to_str().unwrap())]);
+    assert_ne!(captured.status, 0, "{}", captured.stderr);
+    assert!(
+        captured
+            .stderr
+            .contains("state directory is inside the working directory"),
+        "{}",
+        captured.stderr
+    );
+    assert!(!project.join(".symveil").exists());
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
 fn up_refuses_a_missing_release_build() {
     let project = temp_dir("up-no-bin-project");
     let state = temp_dir("up-no-bin-state");
@@ -1670,6 +1874,14 @@ fn up_starts_the_proxy_and_claude_then_stops_it() {
     assert_term_hidden(&captured.stdout);
     assert_term_hidden(&captured.stderr);
     assert_term_hidden(&log);
+    assert!(
+        state.join("audit.jsonl").is_file(),
+        "audit log was not written under SYMVEIL_STATE"
+    );
+    assert!(
+        !project.join(".symveil").exists(),
+        "proxy wrote .symveil into the project"
+    );
     let health = Command::new("curl")
         .args([
             "-fsS",

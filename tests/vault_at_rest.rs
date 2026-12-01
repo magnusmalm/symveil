@@ -71,10 +71,10 @@ fn use_file_key() {
 async fn proxy_masks_a_secret_and_restores_it_after_restart() {
     use_file_key();
     let root = temp_dir("e2e-vault");
-    let symveil_dir = root.join(".symveil");
+    let symveil_dir = sibling_state(&root);
     let vault_path = symveil_dir.join("vault.json");
     let (mock_url, hits) = spawn_mock(b"{}".to_vec()).await;
-    let proxy = spawn_cli(&root, &mock_url, &mock_url).await;
+    let proxy = spawn_cli(&root, &symveil_dir, &mock_url, &mock_url).await;
     wait_health(&proxy.url).await;
     assert!(
         !vault_path.exists(),
@@ -126,13 +126,17 @@ async fn proxy_masks_a_secret_and_restores_it_after_restart() {
         assert_eq!(mode_bits(&vault_key_path(&vault_path)), 0o600);
         assert_eq!(mode_bits(&symveil_dir.join("audit.jsonl")), 0o600);
     }
+    assert!(
+        !root.join(".symveil").exists(),
+        "vault files landed in the project"
+    );
     drop(proxy);
 
     let (mock_url, _) = spawn_mock(
         format!(r#"{{"choices":[{{"message":{{"content":"was {placeholder}"}}}}]}}"#).into_bytes(),
     )
     .await;
-    let restarted = spawn_cli(&root, &mock_url, &mock_url).await;
+    let restarted = spawn_cli(&root, &symveil_dir, &mock_url, &mock_url).await;
     wait_health(&restarted.url).await;
     let response = client
         .post(format!("{}/v1/chat/completions", restarted.url))
@@ -148,13 +152,14 @@ async fn proxy_masks_a_secret_and_restores_it_after_restart() {
     assert_no_secret(&symveil_dir);
     assert!(!restarted.logs().contains(SECRET), "{}", restarted.logs());
     let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&symveil_dir);
 }
 
 #[tokio::test]
 async fn proxy_migrates_a_plaintext_vault_and_restores_the_old_placeholder() {
     use_file_key();
     let root = temp_dir("e2e-migrate");
-    let symveil_dir = root.join(".symveil");
+    let symveil_dir = sibling_state(&root);
     std::fs::create_dir(&symveil_dir).unwrap();
     #[cfg(unix)]
     let dir_mode = mode_bits(&symveil_dir);
@@ -179,7 +184,7 @@ async fn proxy_migrates_a_plaintext_vault_and_restores_the_old_placeholder() {
         format!(r#"{{"choices":[{{"message":{{"content":"was {placeholder}"}}}}]}}"#).into_bytes(),
     )
     .await;
-    let proxy = spawn_cli(&root, &mock_url, &mock_url).await;
+    let proxy = spawn_cli(&root, &symveil_dir, &mock_url, &mock_url).await;
     wait_health(&proxy.url).await;
     assert_no_secret(&symveil_dir);
     let sealed: serde_json::Value =
@@ -218,6 +223,10 @@ async fn proxy_migrates_a_plaintext_vault_and_restores_the_old_placeholder() {
     assert!(!text.contains(placeholder), "{text}");
     assert_no_secret(&symveil_dir);
     assert!(!proxy.logs().contains(SECRET), "{}", proxy.logs());
+    assert!(
+        !root.join(".symveil").exists(),
+        "vault files landed in the project"
+    );
     drop(proxy);
 
     let (mock_url, _) = spawn_mock(
@@ -225,7 +234,7 @@ async fn proxy_migrates_a_plaintext_vault_and_restores_the_old_placeholder() {
             .into_bytes(),
     )
     .await;
-    let restarted = spawn_cli(&root, &mock_url, &mock_url).await;
+    let restarted = spawn_cli(&root, &symveil_dir, &mock_url, &mock_url).await;
     wait_health(&restarted.url).await;
     let response = client
         .post(format!("{}/v1/chat/completions", restarted.url))
@@ -238,13 +247,15 @@ async fn proxy_migrates_a_plaintext_vault_and_restores_the_old_placeholder() {
     assert!(text.contains(SECRET), "{text}");
     assert_no_secret(&symveil_dir);
     let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&symveil_dir);
 }
 
 #[test]
 fn proxy_exits_when_the_key_is_missing() {
     use_file_key();
     let root = temp_dir("cli-missing-key");
-    let vault_path = root.join(".symveil").join("vault.json");
+    let state = sibling_state(&root);
+    let vault_path = state.join("vault.json");
     std::fs::create_dir_all(vault_path.parent().unwrap()).unwrap();
     let mut vault = Vault::create(vault_path.clone());
     vault
@@ -254,20 +265,22 @@ fn proxy_exits_when_the_key_is_missing() {
     let sealed = std::fs::read(&vault_path).unwrap();
     std::fs::remove_file(vault_key_path(&vault_path)).unwrap();
 
-    let err = proxy_fails(&root);
+    let err = proxy_fails(&root, &state);
     assert!(err.contains("missing"), "{err}");
     assert!(err.contains("unchanged"), "{err}");
     assert!(err.contains("empty vault"), "{err}");
     assert_eq!(std::fs::read(&vault_path).unwrap(), sealed);
     assert!(!vault_key_path(&vault_path).exists());
     let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&state);
 }
 
 #[test]
 fn proxy_exits_when_the_key_is_wrong() {
     use_file_key();
     let root = temp_dir("cli-wrong-key");
-    let vault_path = root.join(".symveil").join("vault.json");
+    let state = sibling_state(&root);
+    let vault_path = state.join("vault.json");
     std::fs::create_dir_all(vault_path.parent().unwrap()).unwrap();
     let mut vault = Vault::create(vault_path.clone());
     vault
@@ -286,7 +299,7 @@ fn proxy_exits_when_the_key_is_wrong() {
     let wrong = std::fs::read(vault_key_path(&other_path)).unwrap();
     std::fs::copy(vault_key_path(&other_path), vault_key_path(&vault_path)).unwrap();
 
-    let err = proxy_fails(&root);
+    let err = proxy_fails(&root, &state);
     assert!(err.contains("unchanged"), "{err}");
     assert!(err.contains("empty vault"), "{err}");
     assert!(
@@ -296,13 +309,15 @@ fn proxy_exits_when_the_key_is_wrong() {
     assert_eq!(std::fs::read(&vault_path).unwrap(), sealed);
     assert_eq!(std::fs::read(vault_key_path(&vault_path)).unwrap(), wrong);
     let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&other_dir);
 }
 
-fn proxy_fails(repo: &Path) -> String {
+fn proxy_fails(project: &Path, state: &Path) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_symveil"))
-        .current_dir(repo)
+        .current_dir(project)
         .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("SYMVEIL_STATE", state)
         .args(["proxy", "--repo", ".", "--port", "0"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -344,19 +359,21 @@ fn proxy_fails(repo: &Path) -> String {
     err
 }
 
-async fn spawn_cli(repo: &Path, openai: &str, anthropic: &str) -> RunningProxy {
-    let repo = repo.to_path_buf();
+async fn spawn_cli(project: &Path, state: &Path, openai: &str, anthropic: &str) -> RunningProxy {
+    let project = project.to_path_buf();
+    let state = state.to_path_buf();
     let openai = openai.to_string();
     let anthropic = anthropic.to_string();
-    tokio::task::spawn_blocking(move || spawn_cli_blocking(&repo, &openai, &anthropic))
+    tokio::task::spawn_blocking(move || spawn_cli_blocking(&project, &state, &openai, &anthropic))
         .await
         .unwrap()
 }
 
-fn spawn_cli_blocking(repo: &Path, openai: &str, anthropic: &str) -> RunningProxy {
+fn spawn_cli_blocking(project: &Path, state: &Path, openai: &str, anthropic: &str) -> RunningProxy {
     let child = Command::new(env!("CARGO_BIN_EXE_symveil"))
-        .current_dir(repo)
+        .current_dir(project)
         .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("SYMVEIL_STATE", state)
         .args([
             "proxy",
             "--repo",
@@ -507,6 +524,11 @@ fn names_in(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+fn sibling_state(project: &Path) -> PathBuf {
+    let name = project.file_name().unwrap().to_string_lossy();
+    project.with_file_name(format!("{name}-state"))
 }
 
 fn temp_dir(label: &str) -> PathBuf {
