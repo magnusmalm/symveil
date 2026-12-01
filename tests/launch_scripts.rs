@@ -163,6 +163,8 @@ fn shellcheck_launch_scripts() {
             "scripts/symveil-claude",
             "scripts/symveil-grok",
             "scripts/symveil-common.sh",
+            "scripts/grok-smoke.sh",
+            "contrib/grok-smoke-notify.sh",
         ])
         .current_dir(repo())
         .status()
@@ -344,4 +346,49 @@ fn scripts_refuse_a_health_body_that_is_not_ok_and_hide_userinfo() {
     assert!(!dir2.join("args").exists());
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn grok_smoke_refuses_a_git_repo_and_a_caller_path() {
+    let dir = temp_dir("smoke-refuse");
+    write_exe(
+        &dir.join("grok"),
+        "#!/bin/sh\nprintf '%s\\n' ran > \"${CAPTURE:?}/ran\"\n",
+    );
+    let path = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let repo_run = Command::new("scripts/grok-smoke.sh")
+        .current_dir(repo())
+        .env("PATH", &path)
+        .env("CAPTURE", &dir)
+        .output()
+        .unwrap();
+    assert!(!repo_run.status.success());
+    let err = String::from_utf8_lossy(&repo_run.stderr);
+    assert!(
+        err.contains("refusing to run inside a git repository"),
+        "{err}"
+    );
+    assert!(!dir.join("ran").exists(), "grok started inside the repo");
+
+    let outside = temp_dir("smoke-outside");
+    let path_run = Command::new(repo().join("scripts/grok-smoke.sh"))
+        .current_dir(&outside)
+        .env("PATH", &path)
+        .env("CAPTURE", &dir)
+        .arg(outside.display().to_string())
+        .output()
+        .unwrap();
+    assert!(!path_run.status.success());
+    let err = String::from_utf8_lossy(&path_run.stderr);
+    assert!(
+        err.contains("refusing to run outside its temp dir"),
+        "{err}"
+    );
+    assert!(!dir.join("ran").exists(), "grok started for a caller path");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
 }

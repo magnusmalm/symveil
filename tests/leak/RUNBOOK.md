@@ -66,35 +66,17 @@ This repository was not run against Claude Code. Subscription traffic may ignore
 
 ## 3. Grok Build
 
-Grok Build can send a session-title request straight to `https://cli-chat-proxy.grok.com`, ignoring the custom base URL. Point `session_summary` at the SymVeil model or that call never hits the proxy. The README in this repo has the fuller note from the 1.0.52 check.
+The subscription path is `GROK_CLI_CHAT_PROXY_BASE_URL`. `scripts/symveil-grok` sets that to the local proxy, so chat, the default session-title model, and the models list are meant to follow it. A custom `[model]` `base_url` does not move titles by itself: titles use `models.session_summary`, a separate built-in model unless you point that setting at the custom model. The README has the source note. This harness still starts against the mock, not the live subscription host.
 
-`~/.grok/config.toml`:
-
-```toml
-[models]
-default = "symveil-grok"
-session_summary = "symveil-grok"
-
-[model.symveil-grok]
-model = "grok-4.7"
-base_url = "http://127.0.0.1:8787/v1"
-name = "Grok 4.7 via SymVeil"
-env_key = "XAI_API_KEY"
-api_backend = "responses"
-context_window = 128000
-supports_backend_search = false
-```
-
-With the proxy still aimed at the mock, `scripts/symveil-grok` checks `GET /health` and exits without starting Grok Build when the proxy is down. It sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/v1`, `GROK_MODELS_LIST_URL` to `<origin>/v1/models`, and `GROK_REQUEST_COMPRESSION=0`. The compression switch stays off so the client does not send a coding the proxy has not seen. The proxy still decodes `zstd` when a request uses it. The script does not print API keys or tokens. Extra arguments are forwarded.
+With the proxy still aimed at the mock, `scripts/symveil-grok` checks `GET /health` and exits without starting Grok Build when the proxy is down. It sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/v1`, `GROK_MODELS_LIST_URL` to `<origin>/v1/models`, and `GROK_REQUEST_COMPRESSION=0`. The compression switch stays off so the client does not send a coding the proxy has not seen. The proxy still decodes `zstd` when a request uses it. The script does not print API keys or tokens. Extra arguments are forwarded. Do not export `XAI_API_KEY` for this pass. A model `env_key` would switch the client onto API billing.
 
 ```bash
-export XAI_API_KEY=stand-in
-scripts/symveil-grok -p "Read configs/fan.env and firmware/tundrahorn_fan.c" -m symveil-grok
+scripts/symveil-grok -p "Read configs/fan.env and firmware/tundrahorn_fan.c"
 ```
 
 Grok Build sends the machine hostname and home-directory paths. This build masks a hostname when it is under `internal_domains`. It masks a path only where a configured term or person token appears. A machine name and a home path can still reach the mock. That is not a gated canary.
 
-Confirm the mock saw `POST /v1/responses`, the secret values were placeholders, and nothing in the capture went to `cli-chat-proxy.grok.com`. Then restart the proxy with `--openai-base https://api.x.ai` and `--anthropic-base https://api.x.ai` and repeat on the synthetic repo only.
+Confirm the mock saw `POST /v1/responses` for the reply and for the title, the secret values were placeholders, and nothing in the capture went straight to `cli-chat-proxy.grok.com` or `api.x.ai` while the proxy still pointed at the mock. Then restart the proxy with `--openai-base https://cli-chat-proxy.grok.com` for the subscription, or `--openai-base https://api.x.ai` for the billed API, and repeat on the synthetic repo only. The API host drops `reasoning.encrypted_content` from `include`. The subscription host does not.
 
 Server-side tools (web search, code interpreter) run at the provider when a real API is used. They were not part of this harness.
 

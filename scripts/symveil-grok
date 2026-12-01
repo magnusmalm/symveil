@@ -1,13 +1,18 @@
 #!/bin/sh
-# Start Grok Build through a local SymVeil proxy.
+# Start Grok Build through a local SymVeil proxy on the subscription path.
 # Exits without starting the client when the proxy health check fails.
-# Does not print API keys or tokens.
+# Does not print API keys or tokens, and does not set XAI_API_KEY.
 #
-# Sets GROK_CLI_CHAT_PROXY_BASE_URL to <origin>/v1,
-# GROK_MODELS_LIST_URL to <origin>/v1/models, and GROK_REQUEST_COMPRESSION=0.
+# Sets GROK_CLI_CHAT_PROXY_BASE_URL to <origin>/v1. That is the base Grok uses
+# for session-auth chat, the default session-title model, and auxiliary calls.
+# Also sets GROK_MODELS_LIST_URL to <origin>/v1/models and
+# GROK_REQUEST_COMPRESSION=0. No [model] base_url is required.
 # Compression stays off in the client so an encoding the proxy does not know
 # is not sent. The proxy still decodes zstd, gzip, deflate, and br.
 # Remaining arguments are forwarded to grok.
+#
+# Point the proxy at https://cli-chat-proxy.grok.com (origin, no /v1).
+# A model that sets env_key or api_key uses API-key billing instead.
 #
 # SYMVEIL_HOST and SYMVEIL_PORT default to 127.0.0.1 and 8787.
 # SYMVEIL_PROXY sets the origin in one value and has no /v1 suffix.

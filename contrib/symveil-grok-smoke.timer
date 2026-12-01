@@ -1,0 +1,14 @@
+# Weekly subscription smoke. Local user bus only.
+#   cp contrib/symveil-grok-smoke.timer ~/.config/systemd/user/
+#   systemctl --user enable --now symveil-grok-smoke.timer
+
+[Unit]
+Description=Weekly SymVeil Grok subscription smoke
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+Unit=symveil-grok-smoke.service
+
+[Install]
+WantedBy=timers.target

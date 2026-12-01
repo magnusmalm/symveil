@@ -1,0 +1,16 @@
+# Starts the smoke service when the grok binary changes.
+# PathChanged is the binary from `command -v grok`. The default below is the
+# user-local install path; edit it before enabling.
+#   cp contrib/symveil-grok-smoke.path ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now symveil-grok-smoke.path
+
+[Unit]
+Description=Watch the grok binary and run the SymVeil smoke
+
+[Path]
+PathChanged=%h/.local/bin/grok
+Unit=symveil-grok-smoke.service
+
+[Install]
+WantedBy=default.target

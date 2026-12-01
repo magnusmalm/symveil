@@ -150,7 +150,7 @@ SYMVEIL_PORT=8790 scripts/symveil-claude
 
 Claude Code can also load claude.ai MCP connectors. Those calls go to claude.ai and bypass SymVeil. The script turns the connectors off. Leaving one enabled sends that traffic around the proxy.
 
-`scripts/symveil-grok` sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/v1`, `GROK_MODELS_LIST_URL` to `<origin>/v1/models`, and `GROK_REQUEST_COMPRESSION=0`. Extra arguments are forwarded to `grok`. Compression stays off in the client so a coding the proxy does not know is not sent. The proxy still accepts `zstd`, `gzip`, `deflate`, and `br` when a request uses them. See [Compressed bodies](#compressed-bodies).
+`scripts/symveil-grok` is the subscription launch path. It sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/v1`, `GROK_MODELS_LIST_URL` to `<origin>/v1/models`, and `GROK_REQUEST_COMPRESSION=0`. It does not set `XAI_API_KEY` and does not need a `[model]` `base_url`. Extra arguments are forwarded to `grok`. Compression stays off in the client so a coding the proxy does not know is not sent. The proxy still accepts `zstd`, `gzip`, `deflate`, and `br` when a request uses them. See [Compressed bodies](#compressed-bodies).
 
 Claude Code and Grok Build include the machine hostname and home-directory paths in the request. This build masks a hostname when it is under `internal_domains`. It masks a path only where a configured term or person token appears. A machine name and a home path can still reach upstream.
 
@@ -168,30 +168,46 @@ The upstream request is the redacted plaintext. `Content-Encoding` is removed an
 
 ## Grok Build
 
-Checked with Grok Build 1.0.52 (`grok`) and a local mock upstream that recorded every request and returned a streaming reply, including a `run_terminal_command` tool call. Testing was against that mock. It was not run against `https://api.x.ai`.
+The default path is the Grok subscription, not API billing. `grok login` stores a session. The client sends that session as `Authorization: Bearer` (the sampler's `prepare_bearer` refreshes it) plus `x-grok-*` headers. SymVeil copies those headers, and `Cookie` if the client sends one. It does not log, store, or print the values. A model `api_key` or `env_key` beats the session and selects API-key inference.
 
-> **Session titles call xAI directly unless you reroute them.** Grok Build's session-title generation calls `https://cli-chat-proxy.grok.com` directly (observed with `grok-4.6` on `POST /v1/responses`). That request ignores the custom `base_url` and bypasses SymVeil, so the start of the prompt may reach xAI unredacted. With a stand-in key the call returned 401 and still left the machine.
->
-> No setting was found that disables this first title call. `features.title_refresh` and `GROK_TITLE_REFRESH` control a later refresh of an existing title. The docs and the 1.0.52 source (`models.session_summary`, env `GROK_SESSION_SUMMARY_MODEL`) select the model used for the title. Point that at the SymVeil custom model, as in the `config.toml` example. With `session_summary` set to that model, the mock recorded the title `POST /v1/responses` on the SymVeil base as `grok-4.7`, the secret in that body was already an `@@sv:…@@` placeholder, and grok made no request to `cli-chat-proxy.grok.com`.
+Checked with Grok Build 1.0.52 (`grok`) and a local mock upstream that recorded every request and returned a streaming reply, including a `run_terminal_command` tool call. That check was against the mock. It was not a logged-in call to `https://cli-chat-proxy.grok.com`, and it was not run against `https://api.x.ai` except for the live `include` rejection noted below.
 
-`responses` and `chat_completions` follow `--openai-base`. `messages` follows `--anthropic-base`. `GET /v1/models` follows `--openai-base`. Origins have no trailing `/v1`. The check pointed the two flags at two different mocks so the routes stayed distinct. Grok 4.7 used the Responses API.
+Public grok source at `2bdd1d6` (2026-09-29) is not the 1.0.52 tree. In that source the compiled subscription base is `https://cli-chat-proxy.grok.com/v1`. `GROK_CLI_CHAT_PROXY_BASE_URL` replaces it. Built-in models use that URL for session auth. API-key auth uses `api_base_url` (`GROK_XAI_API_BASE_URL`, default `https://api.x.ai/v1`). `GET` models uses `GROK_MODELS_LIST_URL` or `{base}/models`. Session titles use `models.session_summary`, which resolves to a built-in model (default `grok-4.6` in that source), not the chat model. A custom `[model]` `base_url` does not move the title. With no custom model, `scripts/symveil-grok` therefore sends chat, the default title model, and the models list through the proxy. This was read from that source. A logged-in 1.0.52 binary was not re-checked here.
+
+`responses` and `chat_completions` follow `--openai-base`. `messages` follows `--anthropic-base`. `GET /v1/models` follows `--openai-base`. Origins have no trailing `/v1`. The launch script sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/v1`, and grok appends `/responses` onto that base, so the proxy sees `/v1/responses` and joins it to `https://cli-chat-proxy.grok.com`.
 
 ```bash
 ./target/release/symveil proxy --port 8787 \
-  --openai-base https://api.x.ai \
-  --anthropic-base https://api.x.ai
+  --openai-base https://cli-chat-proxy.grok.com
+scripts/symveil-grok -p "Explain this repo."
 ```
 
-`https://api.x.ai` is the origin for the real Responses API. The `messages` route was checked against the mock only.
+No `XAI_API_KEY`, and no `[model]` `base_url`, for that setup. `grok login` has to have been done already. SymVeil redacts the body and restores the reply. It does not sandbox the agent.
 
-`~/.grok/config.toml` for the three backends that completed a turn through the proxy:
+`include` on `POST /v1/responses`:
+
+| Entry | `cli-chat-proxy.grok.com` | `api.x.ai` |
+| --- | --- | --- |
+| `reasoning.encrypted_content` | forwarded | removed |
+| `output.encrypted_content` | forwarded | removed |
+| any other `include` entry | forwarded | forwarded |
+| a reasoning item's `encrypted_content` | forwarded | forwarded |
+| `stream_tool_calls` | forwarded | forwarded |
+
+The removal runs only when the configured upstream host is `api.x.ai`. A live call to `https://api.x.ai/v1/responses` returned `400 Argument not supported: "reasoning.encrypted_content" in "include" field`. `output.encrypted_content` is the same error shape. The subscription host accepts `reasoning.encrypted_content`, so that upstream is left unchanged. Message text is not rewritten except by redaction. Other hosts, including a loopback mock, are left unchanged.
+
+### API billing alternative
+
+`https://api.x.ai` bills the API. Use it only when you want that, and expect the `include` rows above.
+
+```bash
+./target/release/symveil proxy --port 8787 \
+  --openai-base https://api.x.ai
+```
 
 ```toml
 [models]
 default = "symveil-grok"
-# Reroute session-title generation through this model. Without it, grok calls
-# https://cli-chat-proxy.grok.com directly and the start of the prompt is not redacted.
-session_summary = "symveil-grok"
 
 [model.symveil-grok]
 model = "grok-4.7"
@@ -201,46 +217,36 @@ env_key = "XAI_API_KEY"
 api_backend = "responses"
 context_window = 128000
 supports_backend_search = false
-
-[model.symveil-chat]
-model = "grok-4.7-chat"
-base_url = "http://127.0.0.1:8787/v1"
-env_key = "XAI_API_KEY"
-api_backend = "chat_completions"
-context_window = 128000
-
-[model.symveil-messages]
-model = "messages-via-symveil"
-base_url = "http://127.0.0.1:8787/v1"
-env_key = "XAI_API_KEY"
-api_backend = "messages"
-context_window = 128000
-extra_headers = { "anthropic-version" = "2023-06-01" }
 ```
 
-```bash
-export XAI_API_KEY=...
-grok -p "Explain this repo." -m symveil-grok
-```
-
-Grok requires `XAI_API_KEY` for that model list and for API-key inference. The check used a stand-in key. The mock received `Authorization: Bearer` on all three backends, and `anthropic-version: 2023-06-01` on `messages`.
-
-`scripts/symveil-grok` is the launch path for this check. It points `GROK_CLI_CHAT_PROXY_BASE_URL` and `GROK_MODELS_LIST_URL` at the proxy and sets `GROK_REQUEST_COMPRESSION=0`. The custom `base_url` in `config.toml` is the other way to send the chat request through SymVeil. The script still refuses to start `grok` when `GET /health` fails.
-
-Two environment variables were checked on their own, without relying on the custom `base_url`:
+`env_key` selects API-key auth, which uses `https://api.x.ai/v1` unless `GROK_XAI_API_BASE_URL` or the model's `base_url` says otherwise. A custom `base_url` does not by itself move session titles. Titles follow the title model's own base. On the subscription path that base is `GROK_CLI_CHAT_PROXY_BASE_URL`. On this API model, set `session_summary` to the same model if the title should use its `base_url`.
 
 ```bash
 export GROK_XAI_API_BASE_URL=http://127.0.0.1:8787/v1
 grok -p "Explain this repo." -m grok-4.7
 ```
 
-That sent `POST /v1/responses` for `grok-4.7` through SymVeil, and fetched `GET /v1/models` from the same base. `GROK_MODELS_BASE_URL=http://127.0.0.1:8787/v1` made `grok models` read `{base}/models` through SymVeil. The command listed the mock entries (`grok-4.7`, `mock-chat`) and the custom models from `config.toml`. The list body is the upstream JSON.
+That form was checked against a mock: `POST /v1/responses` for `grok-4.7` went through SymVeil, and `GET /v1/models` used the same base. `GROK_MODELS_BASE_URL=http://127.0.0.1:8787/v1` made `grok models` read `{base}/models` through SymVeil. The command listed the mock entries (`grok-4.7`, `mock-chat`) and the custom models from `config.toml`. The list body is the upstream JSON. The mock received `Authorization: Bearer`. The stand-in key was not printed. `messages` was checked against the mock only, with `anthropic-version: 2023-06-01`.
 
 On the recorded requests, the AWS example key, a `password = "…"` assignment, `db.payments.corp`, and `10.8.8.8` arrived as `@@sv:…@@` placeholders. After Grok ran the restored tool and read a file, the GitHub PAT in that file was a placeholder on the next request. The code identifier `aurora_rcc_enable_pll` was still in the body. This build masks secrets, addresses, and internal hostnames. The local audit log omits secret values and stores the original IP and hostname. It does not store the API key.
 
 Streamed text and tool-call arguments came back with the AWS key restored. Grok ran `run_terminal_command`, and the shell printed that key.
 
 Server-side tools (web search, code interpreter, and the other hosted Responses tools) were not part of the run: web search was disabled, and `supports_backend_search` was false. Those tools run on xAI when the real API is used.
+
+### Smoke
+
+`scripts/grok-smoke.sh` is synthetic and local. Run it from a directory that is not a git checkout. It makes its own temp directory, refuses to stay anywhere else, and does not point grok at a project. The default uses the existing `grok login` and unsets `XAI_API_KEY` for that process. `--api` is the billed path and requires `XAI_API_KEY` already in the environment. The script never prints the key or the login token.
+
+The subscription run puts `symveil-capture` between the proxy and `https://cli-chat-proxy.grok.com`, then checks that a title request and a reply both returned HTTP 200, that grok printed a reply, and that the capture scan says the canary value is masked. Any 4xx or 5xx exits non-zero. `symveil-capture` is not built by this tree. Point `SYMVEIL_CAPTURE` at that binary, or put it on `PATH`. `--api` connects the proxy straight to `https://api.x.ai` so the `include` normalization sees that host, and it does not record bodies.
+
+```bash
+cd /tmp
+/path/to/symveil/scripts/grok-smoke.sh
+/path/to/symveil/scripts/grok-smoke.sh --api
+```
+
+`contrib/grok-smoke-notify.sh` appends `pass` or `fail exit=N` to `$XDG_STATE_HOME/symveil/grok-smoke.log` (or `~/.local/state/symveil/`) and calls `notify-send` on failure. The log line has no reply and no token. `contrib/symveil-grok-smoke.path` starts that when the grok binary changes, and `contrib/symveil-grok-smoke.timer` starts it weekly. Both are user units. Nothing in CI enables them. Edit `PathChanged` to the path from `command -v grok`, substitute `@ROOT@` in the service file, then `systemctl --user enable --now` the path unit and the timer.
 
 ## Configuration
 
@@ -377,7 +383,7 @@ Point the proxy at a non-default file with `learned = "learned.toml"` under `[re
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-shellcheck -s sh -x scripts/symveil-claude scripts/symveil-grok scripts/symveil-common.sh
+shellcheck -s sh -x scripts/symveil-claude scripts/symveil-grok scripts/symveil-common.sh scripts/grok-smoke.sh contrib/grok-smoke-notify.sh
 make leak-test
 make leak-streak
 ```

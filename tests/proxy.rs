@@ -30,6 +30,8 @@ struct Recorded {
     path: String,
     body: Vec<u8>,
     authorization: Option<String>,
+    cookie: Option<String>,
+    grok_session: Option<String>,
     api_key: Option<String>,
     accept_encoding: Option<String>,
     content_encoding: Option<String>,
@@ -827,6 +829,8 @@ async fn mock_handler(State(state): State<MockState>, req: Request<Body>) -> Res
             path,
             body: Vec::new(),
             authorization: header_string(&headers, "authorization"),
+            cookie: header_string(&headers, "cookie"),
+            grok_session: header_string(&headers, "x-grok-session-id"),
             api_key: header_string(&headers, "x-api-key"),
             accept_encoding: header_string(&headers, "accept-encoding"),
             content_encoding: header_string(&headers, "content-encoding"),
@@ -1799,5 +1803,144 @@ async fn compressed_upstream_response_is_not_forwarded_unrestored() {
     assert!(audit.contains("compressed-response"), "{audit}");
     assert!(audit.contains("\"encoding\":\"gzip\""), "{audit}");
     assert!(!audit.contains(&aws), "{audit}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Recorded Grok Build Responses shape. The subscription host keeps
+/// `reasoning.encrypted_content` in `include`. `api.x.ai` drops that entry
+/// and `output.encrypted_content`. Auth header values are forwarded and are
+/// not written to the audit log.
+#[tokio::test]
+async fn grok_include_stays_on_the_subscription_host_and_drops_on_api_xai() {
+    let _logs = install_logs();
+    let session = "Bearer synthetic-session-7f3a";
+    let cookie = "synthetic-session=7f3a";
+    let grok_session = "synthetic-grok-session";
+    let body = r#"{"model":"grok-4.7","store":false,"stream":false,"stream_tool_calls":true,"include":["reasoning.encrypted_content","message.output_text.logprobs","output.encrypted_content"],"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"marker AKIAIOSFODNN7EXAMPLE"}]},{"type":"reasoning","id":"rs_synthetic","encrypted_content":"enc-synthetic","summary":[]}]}"#;
+    let (subscription_base, subscription_hits) = spawn_mock(b"{}".to_vec(), false).await;
+    let (api_base, api_hits) = spawn_mock(b"{}".to_vec(), false).await;
+    let subscription_port: u16 = subscription_base
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let api_port: u16 = api_base.rsplit(':').next().unwrap().parse().unwrap();
+    let http = reqwest::Client::builder()
+        .resolve(
+            "cli-chat-proxy.grok.com",
+            std::net::SocketAddr::from(([127, 0, 0, 1], subscription_port)),
+        )
+        .resolve(
+            "api.x.ai",
+            std::net::SocketAddr::from(([127, 0, 0, 1], api_port)),
+        )
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let redact = RedactSection {
+        internal_domains: Vec::new(),
+        ..RedactSection::default()
+    };
+    let dir = temp_dir("audit-grok-upstreams");
+    let audit_path = dir.join("audit.jsonl");
+    let mut subscription = AppState::new(
+        build_engine(Vault::ephemeral(), &redact).unwrap(),
+        format!("http://cli-chat-proxy.grok.com:{subscription_port}"),
+        "http://127.0.0.1:9".to_string(),
+        AuditLog::open(&audit_path).unwrap(),
+        30,
+    )
+    .unwrap();
+    subscription.http = http.clone();
+    let mut api = AppState::new(
+        build_engine(Vault::ephemeral(), &redact).unwrap(),
+        format!("http://api.x.ai:{api_port}"),
+        "http://127.0.0.1:9".to_string(),
+        AuditLog::open(&dir.join("api-audit.jsonl")).unwrap(),
+        30,
+    )
+    .unwrap();
+    api.http = http;
+    let subscription_proxy = spawn_proxy(subscription).await;
+    let api_proxy = spawn_proxy(api).await;
+    let client = reqwest::Client::new();
+
+    for proxy in [&subscription_proxy, &api_proxy] {
+        let response = client
+            .post(format!("{proxy}/v1/responses"))
+            .header("authorization", session)
+            .header("cookie", cookie)
+            .header("x-grok-session-id", grok_session)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let models = client
+            .get(format!("{proxy}/v1/models"))
+            .header("authorization", session)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(models.status(), 200);
+    }
+
+    let sub = subscription_hits.lock().unwrap();
+    let responses = sub.iter().find(|hit| hit.path == "/v1/responses").unwrap();
+    let forwarded: serde_json::Value = serde_json::from_slice(&responses.body).unwrap();
+    assert_eq!(
+        forwarded["include"],
+        serde_json::json!([
+            "reasoning.encrypted_content",
+            "message.output_text.logprobs",
+            "output.encrypted_content"
+        ])
+    );
+    assert_eq!(forwarded["stream_tool_calls"], true);
+    assert_eq!(forwarded["input"][1]["encrypted_content"], "enc-synthetic");
+    assert_eq!(forwarded["input"][0]["role"], "user");
+    assert_eq!(forwarded["input"][0]["type"], "message");
+    let text = forwarded["input"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(!text.contains("AKIA"), "{text}");
+    assert!(text.contains("@@sv:"), "{text}");
+    assert_eq!(responses.authorization.as_deref(), Some(session));
+    assert_eq!(responses.cookie.as_deref(), Some(cookie));
+    assert_eq!(responses.grok_session.as_deref(), Some(grok_session));
+    assert!(sub.iter().any(|hit| hit.path == "/v1/models"));
+    drop(sub);
+
+    let api_seen = api_hits.lock().unwrap();
+    let responses = api_seen
+        .iter()
+        .find(|hit| hit.path == "/v1/responses")
+        .unwrap();
+    let forwarded: serde_json::Value = serde_json::from_slice(&responses.body).unwrap();
+    assert_eq!(
+        forwarded["include"],
+        serde_json::json!(["message.output_text.logprobs"])
+    );
+    assert_eq!(forwarded["stream_tool_calls"], true);
+    assert_eq!(forwarded["input"][1]["encrypted_content"], "enc-synthetic");
+    let text = forwarded["input"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(!text.contains("AKIA"), "{text}");
+    assert_eq!(responses.authorization.as_deref(), Some(session));
+    assert_eq!(responses.cookie.as_deref(), Some(cookie));
+    assert_eq!(responses.grok_session.as_deref(), Some(grok_session));
+    drop(api_seen);
+
+    let audit = std::fs::read_to_string(&audit_path).unwrap()
+        + &std::fs::read_to_string(dir.join("api-audit.jsonl")).unwrap();
+    assert!(!audit.contains("synthetic-session-7f3a"), "{audit}");
+    assert!(!audit.contains("synthetic-grok-session"), "{audit}");
+    assert!(!audit.contains("AKIA"), "{audit}");
+    let logged = log_lines_containing("synthetic-session-7f3a");
+    assert!(logged.is_empty(), "{logged}");
     let _ = std::fs::remove_dir_all(&dir);
 }

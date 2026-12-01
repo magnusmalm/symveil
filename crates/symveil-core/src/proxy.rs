@@ -202,6 +202,9 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
         );
     }
     let redaction_count = redact::redact_count(&hits);
+    // api.x.ai rejects include values the subscription host accepts. The
+    // rewrite is structural and runs only for that host, after redaction.
+    let redacted = forward_body(&base, &path, redacted);
 
     let url = join_url(&base, &path_and_query);
     let upstream_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
@@ -402,6 +405,59 @@ fn join_url(base: &str, path_and_query: &str) -> String {
     format!("{}{path_and_query}", base.trim_end_matches('/'))
 }
 
+/// Grok Build's subscription backend (`cli-chat-proxy.grok.com`) accepts
+/// `include: ["reasoning.encrypted_content"]`. A live `POST /v1/responses` to
+/// `api.x.ai` returned 400 `Argument not supported: "reasoning.encrypted_content"
+/// in "include" field`. `output.encrypted_content` is the same error shape.
+/// Those two entries are removed only when the configured upstream host is
+/// `api.x.ai`. Other hosts, including the subscription proxy, keep `include`.
+/// Input items, including a reasoning item's `encrypted_content`, are not rewritten.
+fn forward_body(base: &str, path: &str, body: Vec<u8>) -> Vec<u8> {
+    if path == "/v1/responses" && responses_upstream_is_xai_api(base) {
+        normalize_xai_responses_body(body)
+    } else {
+        body
+    }
+}
+
+fn responses_upstream_is_xai_api(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    url.host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.x.ai"))
+}
+
+fn xai_drops_include(value: &str) -> bool {
+    value == "reasoning.encrypted_content" || value == "output.encrypted_content"
+}
+
+fn normalize_xai_responses_body(body: Vec<u8>) -> Vec<u8> {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let drop_include = {
+        let Some(items) = value
+            .get_mut("include")
+            .and_then(|item| item.as_array_mut())
+        else {
+            return body;
+        };
+        let before = items.len();
+        items.retain(|item| !item.as_str().is_some_and(xai_drops_include));
+        if items.len() == before {
+            return body;
+        }
+        items.is_empty()
+    };
+    if drop_include {
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("include");
+        }
+    }
+    serde_json::to_vec(&value).unwrap_or(body)
+}
+
 fn is_hop(name: &str) -> bool {
     HOP.iter().any(|hop| hop.eq_ignore_ascii_case(name))
 }
@@ -411,6 +467,8 @@ fn forward_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
     for (name, value) in headers.iter() {
         // Content-Encoding described the client body. The buffer we send is
         // the redacted plaintext, and reqwest sets Content-Length from it.
+        // Authorization, Cookie, x-api-key, and x-grok-* are copied as opaque
+        // bytes. Their values are not logged, stored, or printed.
         if is_hop(name.as_str()) || name.as_str().eq_ignore_ascii_case("content-encoding") {
             continue;
         }
@@ -627,5 +685,53 @@ mod tests {
         );
         assert_eq!(anthropic["error"]["message"].as_str(), Some(message));
         assert!(!anthropic.to_string().contains("12 bytes secret"));
+    }
+
+    #[test]
+    fn xai_include_normalization_is_the_api_host_only() {
+        assert!(responses_upstream_is_xai_api("https://api.x.ai"));
+        assert!(responses_upstream_is_xai_api("https://API.X.AI/v1"));
+        assert!(responses_upstream_is_xai_api("http://api.x.ai:8787"));
+        assert!(!responses_upstream_is_xai_api(
+            "https://cli-chat-proxy.grok.com"
+        ));
+        assert!(!responses_upstream_is_xai_api(
+            "https://cli-chat-proxy.grok.com/v1"
+        ));
+        assert!(!responses_upstream_is_xai_api("http://127.0.0.1:8787"));
+        assert!(!responses_upstream_is_xai_api("https://api.openai.com"));
+        assert!(!responses_upstream_is_xai_api(
+            "https://not-api.x.ai.example"
+        ));
+        assert!(!responses_upstream_is_xai_api("not a url"));
+
+        let body = br#"{"model":"grok-4.7","store":false,"include":["reasoning.encrypted_content","message.output_text.logprobs","output.encrypted_content"],"stream_tool_calls":true,"input":[{"type":"reasoning","encrypted_content":"enc-synthetic","summary":[]},{"type":"message","role":"user","content":[{"type":"input_text","text":"plain"}]}]}"#;
+        let kept = forward_body(
+            "https://cli-chat-proxy.grok.com",
+            "/v1/responses",
+            body.to_vec(),
+        );
+        assert_eq!(kept, body);
+        let models = forward_body("https://api.x.ai", "/v1/models", body.to_vec());
+        assert_eq!(models, body);
+
+        let stripped = forward_body("https://api.x.ai/v1", "/v1/responses", body.to_vec());
+        let value: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
+        assert_eq!(
+            value["include"],
+            serde_json::json!(["message.output_text.logprobs"])
+        );
+        assert_eq!(value["stream_tool_calls"], true);
+        assert_eq!(value["input"][0]["encrypted_content"], "enc-synthetic");
+        assert_eq!(
+            value["input"][1]["content"][0]["text"], "plain",
+            "message text is not rewritten"
+        );
+
+        let only = br#"{"include":["reasoning.encrypted_content"],"input":[]}"#;
+        let dropped = forward_body("http://api.x.ai:9", "/v1/responses", only.to_vec());
+        let value: serde_json::Value = serde_json::from_slice(&dropped).unwrap();
+        assert!(value.get("include").is_none(), "{value}");
+        assert!(value.get("input").is_some());
     }
 }
