@@ -18,6 +18,11 @@ proxy_pid=
 capture_pid=
 claude_status=
 
+# tracing colors method= into method=<esc>[=. The smoke greps the plain form.
+strip_ansi() {
+  sed -E 's/\x1b\[[0-9;]*[[:alpha:]]//g'
+}
+
 count_matches() {
   pattern=$1
   shift
@@ -26,7 +31,7 @@ count_matches() {
     if [ ! -f "$file" ]; then
       continue
     fi
-    n=$(grep -E -c "$pattern" "$file" || true)
+    n=$(strip_ansi < "$file" | grep -E -c "$pattern" || true)
     total=$((total + n))
   done
   printf '%s\n' "$total"
@@ -36,7 +41,7 @@ filter_log() {
   if [ ! -f "$1" ]; then
     return 0
   fi
-  grep -E -i -v 'authorization|bearer|cookie|x-api-key|sk-ant-|\bakia|\bghp_' "$1" || true
+  strip_ansi < "$1" | grep -E -i -v 'authorization|bearer|cookie|x-api-key|sk-ant-|\bakia|\bghp_' || true
 }
 
 summarize_one() {
@@ -275,7 +280,7 @@ echo "claude-smoke: capture listening ${capture_url}" >&2
 
 # The proxied line (method, path, status) is written to stdout.
 # OpenAI base is a dead port so a stray /v1/models call is not a model 200.
-RUST_LOG=symveil=info,symveil_core=info "$symveil_bin" proxy \
+NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info "$symveil_bin" proxy \
   --repo "$work" \
   --config "$work/symveil.toml" \
   --port 0 \

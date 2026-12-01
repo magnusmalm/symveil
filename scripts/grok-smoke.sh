@@ -24,6 +24,11 @@ capture_pid=
 grok_status=
 
 # grep -c on two files prints "file:count", so sum one file at a time.
+# tracing colors method= into method=<esc>[=. The smoke greps the plain form.
+strip_ansi() {
+  sed -E 's/\x1b\[[0-9;]*[[:alpha:]]//g'
+}
+
 count_matches() {
   pattern=$1
   shift
@@ -32,7 +37,7 @@ count_matches() {
     if [ ! -f "$file" ]; then
       continue
     fi
-    n=$(grep -E -c "$pattern" "$file" || true)
+    n=$(strip_ansi < "$file" | grep -E -c "$pattern" || true)
     total=$((total + n))
   done
   printf '%s\n' "$total"
@@ -42,7 +47,7 @@ filter_log() {
   if [ ! -f "$1" ]; then
     return 0
   fi
-  grep -E -i -v 'authorization|bearer|cookie|x-api-key|x-grok-|auth_header|x_api_key|\bakia|\bghp_' "$1" || true
+  strip_ansi < "$1" | grep -E -i -v 'authorization|bearer|cookie|x-api-key|x-grok-|auth_header|x_api_key|\bakia|\bghp_' || true
 }
 
 summarize_one() {
@@ -384,7 +389,7 @@ else
 fi
 
 # The proxied line (method, path, status) is written to stdout.
-RUST_LOG=symveil=info,symveil_core=info "$symveil_bin" proxy \
+NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info "$symveil_bin" proxy \
   --repo "$work" \
   --config "$work/symveil.toml" \
   --port 0 \

@@ -658,6 +658,7 @@ fn proxy_log_line_matches_the_smoke_grep() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_symveil"))
         .current_dir(&dir)
         .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("NO_COLOR", "1")
         .env("RUST_LOG", "symveil=info,symveil_core=info")
         .args([
             "proxy",
@@ -682,6 +683,10 @@ fn proxy_log_line_matches_the_smoke_grep() {
         http_post(&origin, path, "{\"input\":[]}");
     }
     let stdout = wait_log(&out_path, "path=/v1/messages");
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "proxy log is colored, so the smoke grep cannot see it:\n{stdout}"
+    );
     let stderr = std::fs::read_to_string(&err_path).unwrap();
     let _ = child.kill();
     let _ = child.wait();
