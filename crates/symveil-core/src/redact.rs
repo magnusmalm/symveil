@@ -2056,9 +2056,7 @@ mod tests {
             ..RedactSection::default()
         });
         let secret = "AKIAIOSFODNN7EXAMPLE";
-        secret_engine
-            .redact_str(&format!("note {secret}"))
-            .unwrap();
+        secret_engine.redact_str(&format!("note {secret}")).unwrap();
         let named = serde_json::json!({
             "model": "claude-test",
             "max_tokens": 8,

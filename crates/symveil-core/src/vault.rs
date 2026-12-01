@@ -756,7 +756,11 @@ fn remember(vault: &mut Vault, placeholder: &str, original: &str) -> Result<()> 
         if other != original {
             bail!(
                 "vault {} has a placeholder collision",
-                vault.path.as_deref().unwrap_or(Path::new("vault")).display()
+                vault
+                    .path
+                    .as_deref()
+                    .unwrap_or(Path::new("vault"))
+                    .display()
             );
         }
         return Ok(());
@@ -831,10 +835,7 @@ fn mint_unique(mac: &[u8], original: &str, reverse: &HashMap<String, String>) ->
 }
 
 fn serialize_payload(vault: &Vault) -> Result<Vec<u8>> {
-    let mac = vault
-        .mac
-        .as_ref()
-        .map(|key| STANDARD.encode(key.as_ref()));
+    let mac = vault.mac.as_ref().map(|key| STANDARD.encode(key.as_ref()));
     let file = VaultFile {
         version: VAULT_VERSION,
         mac,

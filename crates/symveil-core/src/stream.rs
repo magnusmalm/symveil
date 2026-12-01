@@ -307,7 +307,10 @@ fn is_incomplete_prefix(text: &str) -> bool {
     if rest.iter().all(|byte| byte.is_ascii_hexdigit()) && rest.len() <= 16 {
         return true;
     }
-    let hex_len = rest.iter().take_while(|byte| byte.is_ascii_hexdigit()).count();
+    let hex_len = rest
+        .iter()
+        .take_while(|byte| byte.is_ascii_hexdigit())
+        .count();
     (hex_len == 8 || hex_len == 16) && rest.len() == hex_len + 1 && rest[hex_len] == b'@'
 }
 
@@ -1037,7 +1040,10 @@ fn server_tool_input(ty: &str) -> bool {
 fn count_unknown_value(value: &Value, map: &HashMap<String, String>) -> usize {
     match value {
         Value::String(text) => count_unknown_tokens(text, map),
-        Value::Array(items) => items.iter().map(|item| count_unknown_value(item, map)).sum(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| count_unknown_value(item, map))
+            .sum(),
         Value::Object(fields) => fields
             .values()
             .map(|child| count_unknown_value(child, map))
@@ -1072,8 +1078,7 @@ fn restore_in_string(
     map: &HashMap<String, String>,
     json_escape_replacements: bool,
 ) -> (String, usize, usize) {
-    let (mut emit, hold, count, unknown) =
-        restore_with_hold(text, map, json_escape_replacements);
+    let (mut emit, hold, count, unknown) = restore_with_hold(text, map, json_escape_replacements);
     let unknown = if hold.contains("@@sv:") {
         unknown + 1
     } else {
@@ -1558,7 +1563,11 @@ mod tests {
     fn passthrough_fields_keep_placeholders_and_free_text_restores() {
         let mut vault = Vault::ephemeral();
         let ph = vault
-            .assign("zephyrmarkerqq", Category::Identifier, Some("keyword".into()))
+            .assign(
+                "zephyrmarkerqq",
+                Category::Identifier,
+                Some("keyword".into()),
+            )
             .unwrap();
         let map = vault.restore_map();
         let message = serde_json::json!({

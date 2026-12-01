@@ -1050,11 +1050,7 @@ async fn run_case(case: Case<'_>) {
     let placeholder = match case.kind {
         Kind::Redact => {
             let (redacted, hits) = engine.redact_str(case.text).unwrap();
-            assert!(
-                !redacted.contains(case.marker),
-                "{}: {redacted}",
-                case.name
-            );
+            assert!(!redacted.contains(case.marker), "{}: {redacted}", case.name);
             Some(
                 hits.into_iter()
                     .find(|hit| hit.original.contains(case.marker))

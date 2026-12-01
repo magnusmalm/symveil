@@ -98,8 +98,18 @@ fn written_config_redacts_the_same_bytes() {
         // Two vaults mint different placeholders for the same term. Both
         // still hide the planted values and restore to the original bytes.
         assert_ne!(left, right, "{}", payload.name);
-        assert_eq!(restore(&in_memory, &left), payload.bytes, "{}", payload.name);
-        assert_eq!(restore(&from_file, &right), payload.bytes, "{}", payload.name);
+        assert_eq!(
+            restore(&in_memory, &left),
+            payload.bytes,
+            "{}",
+            payload.name
+        );
+        assert_eq!(
+            restore(&from_file, &right),
+            payload.bytes,
+            "{}",
+            payload.name
+        );
         let left_text = String::from_utf8_lossy(&left);
         let right_text = String::from_utf8_lossy(&right);
         for planted in planted_secrets() {

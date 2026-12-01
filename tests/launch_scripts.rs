@@ -1189,10 +1189,7 @@ fn claude_smoke_synthetic_thinking_round_trip_hides_the_keyword() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&run.stdout);
     let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        run.status.success(),
-        "stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    assert!(run.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
         stdout.contains("thinking round trip kept the placeholder"),
         "{stdout}"
