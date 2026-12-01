@@ -134,6 +134,25 @@ fn refine(kind: Node, map: &serde_json::Map<String, Value>) -> Node {
     }
 }
 
+/// Top-level fields the upstream parses as protocol or config, not prose.
+fn request_config_key(key: &str) -> bool {
+    matches!(
+        key,
+        "model"
+            | "service_tier"
+            | "tool_choice"
+            | "user"
+            | "reasoning_effort"
+            | "verbosity"
+            | "truncation"
+            | "prompt_cache_key"
+            | "safety_identifier"
+            | "previous_response_id"
+            | "prompt_cache_retention"
+            | "conversation"
+    )
+}
+
 fn is_api_body(map: &serde_json::Map<String, Value>) -> bool {
     const KEYS: &[&str] = &[
         "messages",
@@ -170,7 +189,7 @@ fn child_node(parent: Node, key: &str, value: &Value) -> Node {
     match parent {
         Node::Fragment => Node::Text,
         Node::Request => match key {
-            "system" => text_or_blocks(value),
+            "system" | "instructions" => text_or_blocks(value),
             "messages" => Node::Messages,
             "input" => {
                 if value.is_string() {
@@ -182,6 +201,13 @@ fn child_node(parent: Node, key: &str, value: &Value) -> Node {
                 }
             }
             "tools" => Node::Tools,
+            // Named protocol and config fields stay. Any other string or
+            // number is still scanned, so a secret parked beside the body
+            // (the leak harness echo field, a personnummer stored as a
+            // number) does not go upstream. Objects and arrays that are not
+            // in the allowlist stay whole: thinking, metadata, output_config.
+            _ if request_config_key(key) => Node::Opaque,
+            _ if value.is_string() || value.is_number() => Node::Text,
             _ => Node::Opaque,
         },
         Node::Message | Node::RequestItem => match key {
@@ -1800,6 +1826,45 @@ mod tests {
         assert!(!result.contains("enabled"), "{result}");
         assert!(!prop.contains("high"), "{prop}");
         assert!(tool_token_ok(value["tools"][0]["name"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn extra_scalars_on_an_api_body_are_still_scanned() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            pii: PiiSection {
+                personnummer: true,
+                ..PiiSection::default()
+            },
+            ..RedactSection::default()
+        });
+        let mut body = serde_json::json!({
+            "model": "leak-probe",
+            "max_tokens": 32,
+            "service_tier": "auto",
+            "thinking": {"type": "adaptive"},
+            "messages": [{"role": "user", "content": "ping"}],
+            "echo_me": "note AKIASVCNCANARYKEY001",
+            "input": "fläkt"
+        });
+        body.as_object_mut()
+            .unwrap()
+            .insert("personnummer".into(), Value::from(209903154475u64));
+        let (out, hits) = engine
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("AKIASVCNCANARYKEY001"), "{text}");
+        assert!(!text.contains("209903154475"), "{text}");
+        assert_eq!(value["model"], "leak-probe");
+        assert_eq!(value["service_tier"], "auto");
+        assert_eq!(value["thinking"]["type"], "adaptive");
+        assert_eq!(value["messages"][0]["content"], "ping");
+        assert!(hits
+            .iter()
+            .any(|hit| hit.original == "AKIASVCNCANARYKEY001"));
+        assert!(hits.iter().any(|hit| hit.original == "209903154475"));
     }
 
     #[test]
