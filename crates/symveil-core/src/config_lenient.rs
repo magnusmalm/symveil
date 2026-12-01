@@ -106,6 +106,8 @@ fn redact_schema() -> Schema {
         ("pii", pii_schema()),
         ("names", names_schema()),
         ("learned", Schema::Any),
+        ("keywords", Schema::Any),
+        ("keywords_ignore_case", Schema::Any),
     ])
 }
 

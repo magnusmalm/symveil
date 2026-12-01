@@ -26,6 +26,7 @@ pub mod audit;
 pub mod bench_corpus;
 pub mod category;
 pub mod config;
+pub mod keywords;
 pub mod masker;
 pub mod names;
 pub mod paths;

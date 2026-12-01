@@ -674,6 +674,19 @@ async fn split_aws_and_home_paths_do_not_reach_upstream() {
     let message = aws_home_message();
     let fields = aws_home_fields();
     let chunks = aws_home_chunks();
+    let mut anthropic_content = vec![
+        serde_json::json!({"type": "text", "text": message.clone()}),
+        serde_json::json!({"type": "tool_result", "tool_use_id": "toolu_aws", "content": fields.clone()}),
+        serde_json::json!({"type": "text", "text": "chunks follow"}),
+    ];
+    if let serde_json::Value::Array(extra) = chunks.clone() {
+        anthropic_content.extend(extra);
+    }
+    let mut chat_content = vec![serde_json::json!({"type": "text", "text": message})];
+    if let serde_json::Value::Array(extra) = chunks.clone() {
+        chat_content.extend(extra);
+    }
+    let responses_content = chat_content.clone();
     let redact = RedactSection {
         internal_domains: Vec::new(),
         username: Some("jdoe".to_string()),
@@ -701,16 +714,11 @@ async fn split_aws_and_home_paths_do_not_reach_upstream() {
             serde_json::json!({
                 "model": "claude-test",
                 "max_tokens": 16,
+                "thinking": {"type": "adaptive"},
                 "messages": [{
                     "role": "user",
-                    "content": [
-                        {"type": "text", "text": message},
-                        {"type": "tool_result", "tool_use_id": "toolu_aws", "content": fields},
-                        {"type": "text", "text": "chunks follow"},
-                    ]
-                }],
-                "chunks": chunks,
-                "fields": fields
+                    "content": anthropic_content
+                }]
             }),
         ),
         (
@@ -720,11 +728,9 @@ async fn split_aws_and_home_paths_do_not_reach_upstream() {
             serde_json::json!({
                 "model": "gpt-test",
                 "messages": [
-                    {"role": "user", "content": message},
+                    {"role": "user", "content": chat_content},
                     {"role": "tool", "tool_call_id": "call_aws", "content": fields.to_string()}
-                ],
-                "chunks": chunks,
-                "fields": fields
+                ]
             }),
         ),
         (
@@ -734,11 +740,9 @@ async fn split_aws_and_home_paths_do_not_reach_upstream() {
             serde_json::json!({
                 "model": "gpt-test",
                 "input": [
-                    {"role": "user", "content": message},
+                    {"role": "user", "content": responses_content},
                     {"type": "function_call_output", "call_id": "call_aws", "output": fields.to_string()}
-                ],
-                "chunks": chunks,
-                "fields": fields
+                ]
             }),
         ),
     ];

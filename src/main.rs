@@ -14,7 +14,7 @@ use symveil::build_engine;
 #[cfg(feature = "identifiers")]
 use symveil::category::Category;
 use symveil::check;
-use symveil::config::{resolve_path, Action, Config};
+use symveil::config::{resolve_path, Action, Config, LearnedSource};
 use symveil::proxy::{self, AppState};
 use symveil::redact::{self as policy, Hit};
 use symveil::vault::Vault;
@@ -97,6 +97,15 @@ struct ProxyArgs {
     /// Same as `--check`.
     #[arg(long)]
     dry_run: bool,
+    /// Keyword file. One term per line. Overrides `[redact] keywords`.
+    #[arg(long)]
+    keywords: Option<PathBuf>,
+    /// Match keywords without regard to case.
+    #[arg(long)]
+    keywords_ignore_case: bool,
+    /// Do not load a learned file.
+    #[arg(long)]
+    no_learned: bool,
 }
 
 #[derive(clap::Args)]
@@ -122,6 +131,15 @@ struct CheckArgs {
     /// Print per-phase milliseconds and the learned file size. No file text.
     #[arg(long)]
     timings: bool,
+    /// Keyword file. One term per line. Overrides `[redact] keywords`.
+    #[arg(long)]
+    keywords: Option<PathBuf>,
+    /// Match keywords without regard to case.
+    #[arg(long)]
+    keywords_ignore_case: bool,
+    /// Do not load a learned file.
+    #[arg(long)]
+    no_learned: bool,
 }
 
 #[derive(clap::Args)]
@@ -379,6 +397,9 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
             openai_base: args.openai_base.clone(),
             anthropic_base: args.anthropic_base.clone(),
             timings: false,
+            keywords: args.keywords.clone(),
+            keywords_ignore_case: args.keywords_ignore_case,
+            no_learned: args.no_learned,
         })?;
         print!("{}", report.to_text());
         io::stdout().flush()?;
@@ -393,7 +414,24 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
         .with_target(false)
         .init();
 
-    let (root, mut cfg) = load_context(&args.repo, args.config.as_deref())?;
+    let root = args
+        .repo
+        .canonicalize()
+        .with_context(|| format!("open {}", args.repo.display()))?;
+    if !root.is_dir() {
+        anyhow::bail!("{} is not a directory", root.display());
+    }
+    let mut cfg = Config::load_unmerged(&root, args.config.as_deref())?;
+    if args.no_learned {
+        cfg.redact.learned = LearnedSource::Off;
+    }
+    if let Some(path) = &args.keywords {
+        cfg.redact.keywords = Some(path.to_string_lossy().into_owned());
+    }
+    if args.keywords_ignore_case {
+        cfg.redact.keywords_ignore_case = true;
+    }
+    cfg.apply_runtime_sources(&root)?;
     if let Some(port) = args.port {
         cfg.proxy.port = port;
     }
@@ -479,6 +517,9 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         openai_base: None,
         anthropic_base: None,
         timings: args.timings,
+        keywords: args.keywords,
+        keywords_ignore_case: args.keywords_ignore_case,
+        no_learned: args.no_learned,
     })?;
     if args.json {
         print!("{}", report.to_json()?);

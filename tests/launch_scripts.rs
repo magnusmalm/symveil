@@ -1251,7 +1251,7 @@ curl -sS -o /dev/null --max-time 5 -X POST "$base/v1/messages" \
   -H "anthropic-version: 2023-06-01" \
   -H "anthropic-beta: oauth-synthetic" \
   -H "Content-Type: application/json" \
-  --data '{{"model":"claude-test","messages":[{{"role":"user","content":"AKIAIOSFODNN7EXAMPLE ghp_cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1"}}],"tools":[{{"name":"Bash","description":"run Bash","input_schema":{{"type":"object","properties":{{"command":{{"type":"string"}}}},"required":["command"]}}}}],"tool_choice":{{"type":"tool","name":"Bash"}}}}'
+  --data '{{"model":"claude-test","max_tokens":16,"thinking":{{"type":"adaptive"}},"messages":[{{"role":"user","content":"AKIAIOSFODNN7EXAMPLE ghp_cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1"}}],"tools":[{{"name":"Bash","description":"run Bash","input_schema":{{"type":"object","properties":{{"command":{{"type":"string"}}}},"required":["command"]}}}}],"tool_choice":{{"type":"tool","name":"Bash"}}}}'
 printf '%s\n' ok
 "#,
             args = args.display(),

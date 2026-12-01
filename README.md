@@ -176,7 +176,7 @@ A live Claude Code 2.1.333 run on a claude.ai login printed `ok` and exited 0. T
 
 The docs' description of that path, which this host did not follow: with `ANTHROPIC_BASE_URL` set and no gateway credential, a saved claude.ai login stays the credential and model requests go to that base URL with `Authorization: Bearer` holding the OAuth token. `anthropic-beta` includes the OAuth capability the upstream requires; stripping it fails those requests with 401. `anthropic-version` is `2023-06-01`.
 
-Tool names, tool ids, roles, schema property names, `enum`, `required`, and `cache_control` / `metadata` are not rewritten. A placeholder in `tools[].name` is rejected by Anthropic (`tools.0.custom.name` must match `^[A-Za-z0-9_-]{1,128}$`). Descriptions, message text, and tool-call inputs are still redacted. The same fields are left alone on `/v1/responses` and chat completions (`function.name`, `call_id`, `tool_call_id`).
+On `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, and chat completions, only free text is rewritten: system text, message text, tool and function descriptions, tool-call input strings, tool-result text, document or image source text, and schema `description`, `title`, and `$comment` strings. `thinking` (including `thinking.type` values such as `adaptive`, `enabled`, and `disabled`), `model`, roles, types, tool names and ids, schema property names, types, `enum`, and `required`, and the rest of the request (`output_config`, `context_management`, `mcp_servers`, `tool_choice`, `cache_control`, and the other config fields) are forwarded unchanged. A placeholder in `tools[].name` is rejected by Anthropic (`tools.0.custom.name` must match `^[A-Za-z0-9_-]{1,128}$`).
 
 The docs assign these requests to that base URL: the main turn, a subagent turn (`x-claude-code-agent-id`), compaction (`x-claude-code-request-class: compaction`), and auxiliary calls such as session titles, classifiers, and summaries (`auxiliary`). Whether the 2.1.333 run sent the main turn there is not settled until the kept `proxy.out` is searched for `proxied` with color codes ignored. On a subscription login the background model is the main model. The Haiku background default applies when an Anthropic Console key is the credential, which this launcher unsets. `POST /v1/messages/count_tokens` uses the same base. If that path is absent, Claude Code estimates tokens locally. Gateway model discovery (`GET /v1/models`) is off unless `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` is set. The launcher unsets it, because this proxy would send `/v1/models` to the OpenAI upstream.
 
@@ -397,6 +397,32 @@ mode = "block"
 A remote `http` or `https` image URL is not fetched and is not replaced. The URL string is still scanned by the text rules, except in `pass` mode, which leaves the block untouched. A `data:` URL is inline content and is withheld. A document or file URL is withheld too.
 
 An unknown `mode` fails at startup and names `block`, `pass`, and `scan`.
+
+## Keyword list mode
+
+A keyword file is a list you write yourself. It does not come from `symveil learn`. One term per line. A line that starts with `#` is a comment. `# ignore-case` makes the match case-insensitive; without it the term must match the characters as written. A term matches a whole word (`[A-Za-z0-9_]` on either side keeps it from matching). A phrase matches that phrase, including the spaces. When two terms overlap, the longer one is replaced. Builtin secret detectors still run, and personal-data detectors run when `[redact.pii]` turns them on. Replacement happens only in the free-text fields above. The placeholder is restored in the response, including a streamed reply.
+
+`learned = false` or `--no-learned` does not load `learned.toml`. Learned rules stay as they are when that switch is left off.
+
+```toml
+[redact]
+keywords = "/home/you/.symveil-rcsos/keywords.txt"
+keywords_ignore_case = false
+learned = false
+```
+
+```text
+# ignore-case
+zephyrmarker
+blue widget
+```
+
+```bash
+symveil check --repo /path/to/project --no-learned --keywords ~/.symveil-rcsos/keywords.txt
+symveil proxy --repo /path/to/project --no-learned --keywords ~/.symveil-rcsos/keywords.txt
+```
+
+`check` prints `keywords count=N` and `learned off`. It does not print the terms.
 
 ## Learning lists
 

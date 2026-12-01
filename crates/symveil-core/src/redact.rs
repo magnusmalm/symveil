@@ -36,23 +36,25 @@ struct Span {
 
 /// Where a JSON value sits in an Anthropic or OpenAI request.
 ///
-/// Structural nodes are copied through. `Text` and `ToolInput` are redacted.
+/// An API body redacts an allowlist of free-text locations. Every other field
+/// is forwarded untouched. A JSON value that is not an API body is a fragment:
+/// its strings are still scanned, which is what the labeled-password tests use.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Node {
     /// Top-level chat, messages, or responses body.
     Request,
-    /// Free text, including a bare string and a tool description.
+    /// JSON that is not an API request. Every string is scanned.
+    Fragment,
+    /// Free text.
     Text,
-    /// Do not rewrite this string.
-    Structural,
-    /// `cache_control` or `metadata`. The subtree stays.
+    /// Do not rewrite this string. Children of an object are not walked.
+    Opaque,
+    /// `cache_control`. The subtree stays.
     Frozen,
     /// `tools` array.
     Tools,
     /// One tool definition, including a nested `custom` object.
     Tool,
-    /// `tool_choice` object.
-    ToolChoice,
     /// OpenAI `function` object: name stays, arguments and description do not.
     FunctionSpec,
     /// `messages` array.
@@ -67,12 +69,17 @@ enum Node {
     ContentBlocks,
     /// One content block, refined by its `type`.
     Content,
+    /// `type: text`, `input_text`, or `output_text`.
+    TextBlock,
+    /// `type: document`.
+    Document,
+    /// `source` on a document or an image. Text, data, and url are scanned.
+    DocumentSource,
     /// Anthropic `tool_use`.
     ToolUse,
     /// Anthropic `tool_result`.
     ToolResult,
-    /// `tool_use.input`. String values are redacted. The object keys stay
-    /// unless a builtin secret is the whole key.
+    /// `tool_use.input` or a tool-result object. String values are redacted.
     ToolInput,
     /// OpenAI `tool_calls` array.
     ToolCalls,
@@ -91,22 +98,7 @@ enum Node {
 }
 
 fn keeps_string(kind: Node) -> bool {
-    matches!(
-        kind,
-        Node::Structural
-            | Node::Frozen
-            | Node::Schema
-            | Node::SchemaProps
-            | Node::Tool
-            | Node::ToolUse
-            | Node::ToolChoice
-            | Node::ToolCall
-            | Node::FunctionSpec
-            | Node::FunctionCall
-            | Node::FunctionCallOutput
-            | Node::Tools
-            | Node::Messages
-    )
+    !matches!(kind, Node::Text | Node::Fragment | Node::ToolInput)
 }
 
 fn element_node(kind: Node) -> Node {
@@ -115,10 +107,10 @@ fn element_node(kind: Node) -> Node {
         Node::Messages | Node::RequestItems => Node::RequestItem,
         Node::ContentBlocks => Node::Content,
         Node::ToolCalls => Node::ToolCall,
-        Node::SchemaEnum => Node::Structural,
+        Node::SchemaEnum => Node::Opaque,
         Node::Schema => Node::Schema,
-        Node::ToolInput | Node::Text => Node::Text,
-        _ => Node::Text,
+        Node::ToolInput | Node::Text | Node::Fragment => Node::Text,
+        _ => Node::Opaque,
     }
 }
 
@@ -133,9 +125,41 @@ fn refine(kind: Node, map: &serde_json::Map<String, Value>) -> Node {
             "tool_use" => Node::ToolUse,
             "tool_result" => Node::ToolResult,
             "message" => Node::Message,
+            "document" => Node::Document,
+            "text" | "input_text" | "output_text" => Node::TextBlock,
+            "thinking" | "redacted_thinking" => Node::Opaque,
             _ => kind,
         },
         _ => kind,
+    }
+}
+
+fn is_api_body(map: &serde_json::Map<String, Value>) -> bool {
+    const KEYS: &[&str] = &[
+        "messages",
+        "system",
+        "tools",
+        "input",
+        "tool_choice",
+        "thinking",
+        "output_config",
+        "max_tokens",
+        "max_output_tokens",
+        "context_management",
+        "mcp_servers",
+    ];
+    KEYS.iter().any(|key| map.contains_key(*key))
+}
+
+fn text_or_blocks(value: &Value) -> Node {
+    if value.is_array() {
+        Node::ContentBlocks
+    } else if value.is_string() {
+        Node::Text
+    } else if value.is_object() {
+        Node::ToolInput
+    } else {
+        Node::Opaque
     }
 }
 
@@ -143,57 +167,54 @@ fn child_node(parent: Node, key: &str, value: &Value) -> Node {
     if key == "cache_control" {
         return Node::Frozen;
     }
-    if key == "metadata" && matches!(parent, Node::Request) {
-        return Node::Frozen;
-    }
     match parent {
+        Node::Fragment => Node::Text,
         Node::Request => match key {
-            "model" => Node::Structural,
-            "tools" => Node::Tools,
-            "tool_choice" => {
-                if value.is_string() {
-                    Node::Structural
-                } else {
-                    Node::ToolChoice
-                }
-            }
+            "system" => text_or_blocks(value),
             "messages" => Node::Messages,
-            "input" => Node::RequestItems,
-            "system" => {
-                if value.is_array() {
-                    Node::ContentBlocks
-                } else {
+            "input" => {
+                if value.is_string() {
                     Node::Text
+                } else if value.is_array() {
+                    Node::RequestItems
+                } else {
+                    Node::Opaque
                 }
             }
-            _ => Node::Text,
+            "tools" => Node::Tools,
+            _ => Node::Opaque,
         },
         Node::Message | Node::RequestItem => match key {
-            "role" | "type" | "tool_call_id" => Node::Structural,
             "tool_calls" => Node::ToolCalls,
-            "content" => {
-                if value.is_array() {
-                    Node::ContentBlocks
-                } else {
-                    Node::Text
-                }
-            }
-            _ => Node::Text,
+            "content" => text_or_blocks(value),
+            _ => Node::Opaque,
         },
         Node::Content => match key {
-            "type" => Node::Structural,
-            "text" | "thinking" => Node::Text,
-            "content" => {
-                if value.is_array() {
-                    Node::ContentBlocks
-                } else {
+            "text" => Node::Text,
+            "content" => text_or_blocks(value),
+            "source" => Node::DocumentSource,
+            _ => Node::Opaque,
+        },
+        Node::TextBlock => match key {
+            "text" => Node::Text,
+            _ => Node::Opaque,
+        },
+        Node::Document => match key {
+            "source" => Node::DocumentSource,
+            _ => Node::Opaque,
+        },
+        Node::DocumentSource => match key {
+            "data" | "text" | "url" => {
+                if value.is_string() {
                     Node::Text
+                } else {
+                    Node::Opaque
                 }
             }
-            _ => Node::Text,
+            "content" => text_or_blocks(value),
+            _ => Node::Opaque,
         },
         Node::Tool => match key {
-            "name" | "type" => Node::Structural,
             "description" => Node::Text,
             "input_schema" | "parameters" => Node::Schema,
             "function" => Node::FunctionSpec,
@@ -204,22 +225,14 @@ fn child_node(parent: Node, key: &str, value: &Value) -> Node {
                     Node::Text
                 }
             }
-            _ => Node::Text,
-        },
-        Node::ToolChoice => match key {
-            "type" | "name" => Node::Structural,
-            "function" => Node::FunctionSpec,
-            _ => Node::Text,
+            _ => Node::Opaque,
         },
         Node::FunctionSpec => match key {
-            "name" | "type" => Node::Structural,
-            "description" => Node::Text,
-            "arguments" => Node::Text,
+            "description" | "arguments" => Node::Text,
             "parameters" => Node::Schema,
-            _ => Node::Text,
+            _ => Node::Opaque,
         },
         Node::ToolUse => match key {
-            "type" | "name" | "id" => Node::Structural,
             "input" => {
                 if value.is_string() {
                     Node::Text
@@ -227,33 +240,23 @@ fn child_node(parent: Node, key: &str, value: &Value) -> Node {
                     Node::ToolInput
                 }
             }
-            _ => Node::Text,
+            _ => Node::Opaque,
         },
         Node::ToolResult => match key {
-            "type" | "tool_use_id" => Node::Structural,
-            "content" => {
-                if value.is_array() {
-                    Node::ContentBlocks
-                } else {
-                    Node::Text
-                }
-            }
-            _ => Node::Text,
+            "content" => text_or_blocks(value),
+            _ => Node::Opaque,
         },
         Node::ToolCall => match key {
-            "id" | "type" => Node::Structural,
             "function" => Node::FunctionSpec,
-            _ => Node::Text,
+            _ => Node::Opaque,
         },
         Node::FunctionCall => match key {
-            "type" | "name" | "call_id" | "id" => Node::Structural,
             "arguments" => Node::Text,
-            _ => Node::Text,
+            _ => Node::Opaque,
         },
         Node::FunctionCallOutput => match key {
-            "type" | "call_id" | "id" => Node::Structural,
-            "output" => Node::Text,
-            _ => Node::Text,
+            "output" => text_or_blocks(value),
+            _ => Node::Opaque,
         },
         Node::ToolInput => {
             if value.is_string() {
@@ -264,23 +267,21 @@ fn child_node(parent: Node, key: &str, value: &Value) -> Node {
         }
         Node::Schema => schema_child(key, value),
         Node::SchemaProps => Node::Schema,
-        Node::Text
-        | Node::Structural
-        | Node::Frozen
-        | Node::Tools
+        Node::Text => Node::Text,
+        Node::Opaque | Node::Frozen | Node::SchemaEnum => Node::Opaque,
+        Node::Tools
         | Node::Messages
         | Node::RequestItems
         | Node::ContentBlocks
-        | Node::ToolCalls
-        | Node::SchemaEnum => Node::Text,
+        | Node::ToolCalls => Node::Opaque,
     }
 }
 
 fn schema_child(key: &str, value: &Value) -> Node {
     match key {
         "type" | "format" | "$ref" | "$id" | "$schema" | "pattern" | "contentMediaType"
-        | "contentEncoding" | "const" => Node::Structural,
-        "description" | "title" | "$comment" | "default" | "examples" => Node::Text,
+        | "contentEncoding" | "const" => Node::Opaque,
+        "description" | "title" | "$comment" => Node::Text,
         "enum" | "required" => Node::SchemaEnum,
         "properties" | "patternProperties" | "$defs" | "definitions" => Node::SchemaProps,
         "items"
@@ -297,7 +298,7 @@ fn schema_child(key: &str, value: &Value) -> Node {
         "oneOf" | "anyOf" | "allOf" => Node::Schema,
         _ => {
             if value.is_string() {
-                Node::Text
+                Node::Opaque
             } else {
                 Node::Schema
             }
@@ -353,6 +354,12 @@ impl Engine {
         }
         if redact.names.enabled() {
             maskers.push(Box::new(NameMasker::compile(&redact.names)?));
+        }
+        if !redact.keyword_terms.is_empty() {
+            maskers.push(Box::new(crate::keywords::KeywordMasker::new(
+                &redact.keyword_terms,
+                redact.keywords_ignore_case,
+            )));
         }
         maskers.extend(extra);
         Ok(Self {
@@ -422,7 +429,11 @@ impl Engine {
                 }
             }
             let mut hits = Vec::new();
-            self.redact_value(&mut value, &mut hits, Node::Request)?;
+            let root = match &value {
+                Value::Object(map) if is_api_body(map) => Node::Request,
+                _ => Node::Fragment,
+            };
+            self.redact_value(&mut value, &mut hits, root)?;
             let out = serde_json::to_vec(&value)?;
             return Ok((out, hits));
         }
@@ -467,7 +478,7 @@ impl Engine {
                 }
             }
         }
-        if matches!(kind, Node::Frozen) {
+        if matches!(kind, Node::Frozen | Node::Opaque) {
             return Ok(());
         }
         let number_text = match &*value {
@@ -496,7 +507,7 @@ impl Engine {
                 for item in &mut *items {
                     self.redact_value(item, hits, child)?;
                 }
-                if !matches!(kind, Node::SchemaEnum | Node::Structural | Node::Frozen) {
+                if !matches!(kind, Node::SchemaEnum | Node::Opaque | Node::Frozen) {
                     self.seal_array(items, hits)?;
                 }
             }
@@ -585,7 +596,7 @@ impl Engine {
         kind: Node,
     ) -> Result<()> {
         let kind = refine(kind, map);
-        if matches!(kind, Node::Frozen) {
+        if matches!(kind, Node::Frozen | Node::Opaque) {
             return Ok(());
         }
         let keep_keys = matches!(kind, Node::SchemaProps);
@@ -1675,6 +1686,162 @@ mod tests {
             redacted_text.contains("\"name\":\"Bash\""),
             "{redacted_text}"
         );
+    }
+
+    /// Learned symbols equal to protocol tokens. Free text loses them. Thinking,
+    /// roles, types, tool names, schemas, and other config keep them.
+    #[test]
+    fn protocol_tokens_stay_when_a_learned_symbol_matches() {
+        let words = [
+            "adaptive",
+            "enabled",
+            "auto",
+            "ephemeral",
+            "user",
+            "text",
+            "medium",
+            "high",
+        ];
+        let secrets = words
+            .iter()
+            .map(|word| SecretRule {
+                name: format!("learned-symbol-{word}"),
+                regex: format!(r"\b{word}\b"),
+                action: None,
+            })
+            .collect();
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            secrets,
+            ..RedactSection::default()
+        });
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "temperature": 1,
+            "service_tier": "auto",
+            "thinking": {"type": "adaptive", "display": "enabled"},
+            "output_config": {"effort": "high", "speed": "medium"},
+            "stop_sequences": ["END"],
+            "metadata": {"user_id": "user"},
+            "mcp_servers": [{"type": "stdio", "name": "adaptive"}],
+            "system": "adaptive enabled auto ephemeral user text medium high",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "adaptive enabled auto ephemeral user text medium high"},
+                    {"type": "thinking", "thinking": "adaptive stays here"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"note": "adaptive"}},
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "enabled result"}
+                ]
+            }],
+            "tools": [{
+                "name": "Bash",
+                "description": "adaptive tool",
+                "cache_control": {"type": "ephemeral"},
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "enum": ["adaptive"], "description": "high detail"}
+                    },
+                    "required": ["command"]
+                }
+            }],
+            "tool_choice": {"type": "tool", "name": "Bash"}
+        });
+        let (out, _) = engine
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["thinking"]["type"], "adaptive");
+        assert_eq!(value["thinking"]["display"], "enabled");
+        assert_eq!(value["service_tier"], "auto");
+        assert_eq!(value["output_config"]["effort"], "high");
+        assert_eq!(value["output_config"]["speed"], "medium");
+        assert_eq!(value["metadata"]["user_id"], "user");
+        assert_eq!(value["mcp_servers"][0]["name"], "adaptive");
+        assert_eq!(value["messages"][0]["role"], "user");
+        assert_eq!(value["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(value["messages"][0]["content"][1]["type"], "thinking");
+        assert_eq!(
+            value["messages"][0]["content"][1]["thinking"],
+            "adaptive stays here"
+        );
+        assert_eq!(value["messages"][0]["content"][2]["name"], "Bash");
+        assert_eq!(value["messages"][0]["content"][3]["tool_use_id"], "toolu_1");
+        assert_eq!(value["tools"][0]["name"], "Bash");
+        assert_eq!(value["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            value["tools"][0]["input_schema"]["properties"]["command"]["enum"][0],
+            "adaptive"
+        );
+        assert_eq!(value["tool_choice"]["name"], "Bash");
+        let system = value["system"].as_str().unwrap();
+        let text = value["messages"][0]["content"][0]["text"].as_str().unwrap();
+        let note = value["messages"][0]["content"][2]["input"]["note"]
+            .as_str()
+            .unwrap();
+        let result = value["messages"][0]["content"][3]["content"]
+            .as_str()
+            .unwrap();
+        let description = value["tools"][0]["description"].as_str().unwrap();
+        let prop = value["tools"][0]["input_schema"]["properties"]["command"]["description"]
+            .as_str()
+            .unwrap();
+        for word in words {
+            assert!(!system.contains(word), "system kept {word}: {system}");
+            assert!(!text.contains(word), "text kept {word}: {text}");
+            assert!(
+                !description.contains(word) || word != "adaptive",
+                "{description}"
+            );
+        }
+        assert!(!note.contains("adaptive"), "{note}");
+        assert!(!result.contains("enabled"), "{result}");
+        assert!(!prop.contains("high"), "{prop}");
+        assert!(tool_token_ok(value["tools"][0]["name"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn keywords_redact_free_text_only_and_restore_in_sse() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keywords_ignore_case: false,
+            keyword_terms: vec!["adaptive".into(), "blue widget".into(), "widget".into()],
+            ..RedactSection::default()
+        });
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "thinking": {"type": "adaptive"},
+            "messages": [{
+                "role": "user",
+                "content": "see the blue widget and AKIAIOSFODNN7EXAMPLE"
+            }],
+            "tools": [{"name": "Bash", "description": "adaptive helper"}]
+        });
+        let (out, _) = engine
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["thinking"]["type"], "adaptive");
+        assert_eq!(value["tools"][0]["name"], "Bash");
+        assert_eq!(value["messages"][0]["role"], "user");
+        let text = value["messages"][0]["content"].as_str().unwrap();
+        assert!(!text.contains("blue widget"), "{text}");
+        assert!(!text.contains("widget"), "{text}");
+        assert!(!text.contains("AKIA"), "{text}");
+        let description = value["tools"][0]["description"].as_str().unwrap();
+        assert!(!description.contains("adaptive"), "{description}");
+        let holder = engine.placeholder("blue widget").unwrap();
+        let sse = format!(
+            "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"hold {holder}\"}}}}\n\n"
+        );
+        let mut restorer = stream::SseRestorer::new(engine.restore_map(), false);
+        let restored = restorer.push(sse.as_bytes());
+        let restored = restored + &restorer.finish();
+        assert!(restored.contains("blue widget"), "{restored}");
+        assert!(!restored.contains(holder), "{restored}");
     }
 
     fn tool_token_ok(name: &str) -> bool {

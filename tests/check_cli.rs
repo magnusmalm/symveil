@@ -1138,6 +1138,65 @@ fn check_timings_are_durations_and_bytes_only() {
     assert_both_hidden(&json);
 }
 
+#[test]
+fn check_keyword_mode_counts_terms_and_prints_learned_off() {
+    let tmp = Temp::new("keywords");
+    let repo = tmp.repo();
+    let port = free_port();
+    let learned = repo.join("learned.toml");
+    fs::write(&learned, "[names]\nterms = [\"Bash\"]\n").unwrap();
+    set_mode(&learned, 0o600);
+    let keywords = repo.join("keywords.txt");
+    fs::write(&keywords, "# comment\nzephyrmarkerqq\nblue widget\n").unwrap();
+    set_mode(&keywords, 0o600);
+    let body = clean_body(port).replace(
+        "high_entropy = false\n",
+        "high_entropy = false\nlearned = \"learned.toml\"\nkeywords = \"keywords.txt\"\n",
+    );
+    write_config(&repo, &body);
+    let loaded = run(
+        &tmp.home(),
+        &["check", "--json", "--repo", repo.to_str().unwrap()],
+    );
+    assert!(
+        loaded.status.success(),
+        "{}\n{}",
+        loaded.stderr,
+        loaded.stdout
+    );
+    let loaded_value: Value = serde_json::from_str(&loaded.stdout).unwrap();
+    assert_eq!(loaded_value["names"]["terms"], 2);
+    assert_eq!(loaded_value["learned"]["off"], false);
+    assert_eq!(loaded_value["keywords"]["count"], 2);
+    let out = run(
+        &tmp.home(),
+        &[
+            "check",
+            "--json",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--no-learned",
+            "--keywords",
+            keywords.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{}\n{}", out.stderr, out.stdout);
+    assert!(
+        out.stdout.contains("\"off\": true") || out.stdout.contains("\"off\":true"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("zephyrmarkerqq"), "{}", out.stdout);
+    assert!(!out.stdout.contains("Bash"), "{}", out.stdout);
+    assert!(!out.stdout.contains("blue widget"), "{}", out.stdout);
+    let value: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(value["learned"]["off"], true);
+    assert_eq!(value["learned"]["loaded"], false);
+    assert_eq!(value["names"]["terms"], 1);
+    assert_eq!(value["keywords"]["count"], 2);
+    assert_eq!(value["keywords"]["ignore_case"], false);
+}
+
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {

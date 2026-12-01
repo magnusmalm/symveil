@@ -188,7 +188,10 @@ pub fn redact_section(profile: &Profile) -> RedactSection {
             }],
             people,
         },
-        learned: None,
+        learned: crate::config::LearnedSource::Auto,
+        keywords: None,
+        keywords_ignore_case: false,
+        keyword_terms: Vec::new(),
     }
 }
 

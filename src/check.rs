@@ -19,7 +19,8 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::config::{
-    discover, resolve_path, Action, BinaryMode, Config, LearnedCounts, LearnedOrigin, PiiSection,
+    discover, resolve_path, Action, BinaryMode, Config, LearnedCounts, LearnedOrigin,
+    LearnedSource, PiiSection,
 };
 use crate::{build_engine, Hit, Vault};
 
@@ -57,6 +58,12 @@ pub struct Request {
     /// When set, the report includes per-phase durations and the learned file
     /// size. The line is counts and times only.
     pub timings: bool,
+    /// Keyword file. Overrides `[redact] keywords`.
+    pub keywords: Option<PathBuf>,
+    /// Match keywords without regard to case.
+    pub keywords_ignore_case: bool,
+    /// Do not load a learned file.
+    pub no_learned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +138,10 @@ pub struct Report {
     learned_loaded: bool,
     learned_counts: LearnedCounts,
     learned_mode: Option<String>,
+    learned_off: bool,
+    keyword_count: usize,
+    keyword_ignore_case: bool,
+    keyword_path: Option<String>,
     openai_base: String,
     anthropic_base: String,
     listen: String,
@@ -173,6 +184,7 @@ impl Report {
             &format!("terms={} people={}", self.term_count, self.people_count),
         );
         push_line(&mut out, "learned", &learned_text(self));
+        push_line(&mut out, "keywords", &keywords_text(self));
         push_line(&mut out, "openai", &self.openai_base);
         push_line(&mut out, "anthropic", &self.anthropic_base);
         push_line(
@@ -223,6 +235,11 @@ impl Report {
                 "people": self.people_count,
             },
             "learned": learned_json(self),
+            "keywords": {
+                "count": self.keyword_count,
+                "ignore_case": self.keyword_ignore_case,
+                "path": self.keyword_path,
+            },
             "upstream": {
                 "openai_base": self.openai_base,
                 "anthropic_base": self.anthropic_base,
@@ -448,7 +465,16 @@ pub fn startup_lines(root: &Path, cfg: &Config, config_path: Option<&Path>) -> S
         &domains_text(&cfg.redact.internal_domains),
     );
     push_line(&mut out, "names", &names_line(cfg));
-    push_line(&mut out, "learned", &learned_line(&learned));
+    push_line(
+        &mut out,
+        "learned",
+        &if cfg.redact.learned.is_off() {
+            "off".to_string()
+        } else {
+            learned_line(&learned)
+        },
+    );
+    push_line(&mut out, "keywords", &keywords_line(cfg));
     for warning in &warnings {
         push_line(
             &mut out,
@@ -467,8 +493,18 @@ pub fn inspect(request: &Request) -> Result<Report> {
     let root = canonicalize_repo(&request.repo)?;
     let (mut cfg, config_path, unknown_keys) =
         load_config(&root, request.config.as_deref(), &mut phases)?;
+    if request.no_learned {
+        cfg.redact.learned = LearnedSource::Off;
+    }
+    if let Some(path) = &request.keywords {
+        cfg.redact.keywords = Some(path.to_string_lossy().into_owned());
+    }
+    if request.keywords_ignore_case {
+        cfg.redact.keywords_ignore_case = true;
+    }
     let origin = cfg.learned_origin(&root);
     let learned = read_learned(origin, Some(&mut cfg), Some(&mut phases));
+    cfg.load_keywords(&root)?;
     apply_overrides(&mut cfg, request);
     let vault_path = resolve_path(&root, &cfg.proxy.vault);
     let audit_path = resolve_path(&root, &cfg.proxy.audit_log);
@@ -523,6 +559,10 @@ pub fn inspect(request: &Request) -> Result<Report> {
         learned_loaded: learned.loaded,
         learned_counts: learned.counts,
         learned_mode: learned.mode.map(format_mode),
+        learned_off: cfg.redact.learned.is_off(),
+        keyword_count: cfg.redact.keyword_terms.len(),
+        keyword_ignore_case: cfg.redact.keywords_ignore_case,
+        keyword_path: cfg.redact.keywords.clone(),
         openai_base: display_base(&cfg.proxy.openai_base),
         anthropic_base: display_base(&cfg.proxy.anthropic_base),
         listen: cfg.proxy.listen.clone(),
@@ -1355,6 +1395,9 @@ fn config_label(found: bool, path: Option<&str>) -> String {
 }
 
 fn learned_text(report: &Report) -> String {
+    if report.learned_off {
+        return "off".to_string();
+    }
     let Some(path) = &report.learned_path else {
         return "none".to_string();
     };
@@ -1421,7 +1464,30 @@ fn learned_json(report: &Report) -> Value {
         "keeps": counts.keeps,
         "common_words": counts.common_words,
         "mode": report.learned_mode,
+        "off": report.learned_off,
     })
+}
+
+fn keywords_text(report: &Report) -> String {
+    match &report.keyword_path {
+        None => "none".to_string(),
+        Some(path) => format!(
+            "count={} ignore_case={} path={path}",
+            report.keyword_count,
+            yes(report.keyword_ignore_case)
+        ),
+    }
+}
+
+fn keywords_line(cfg: &Config) -> String {
+    match &cfg.redact.keywords {
+        None => "none".to_string(),
+        Some(path) => format!(
+            "count={} ignore_case={} path={path}",
+            cfg.redact.keyword_terms.len(),
+            yes(cfg.redact.keywords_ignore_case)
+        ),
+    }
 }
 
 fn pii_text(report: &Report) -> String {

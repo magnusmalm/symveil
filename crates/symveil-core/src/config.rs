@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
-use serde::de::Deserializer;
+use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 use symveil_detect::learned::LearnedFile;
 use symveil_detect::literals::literal_pattern;
@@ -375,10 +375,94 @@ pub struct RedactSection {
     /// Company, product, project, and person names. Empty leaves names untouched.
     #[serde(default)]
     pub names: NamesSection,
-    /// `learned.toml` from `symveil learn`. Relative to the repository root.
-    /// When omitted, the proxy reads the user config path if that file exists.
+    /// `learned.toml` from `symveil learn`. A path is relative to the repository
+    /// root. `false` turns learned rules off. When omitted, the proxy reads
+    /// the user config path if that file exists.
+    #[serde(default, deserialize_with = "deserialize_learned")]
+    pub learned: LearnedSource,
+    /// Plain keyword file. One term per line. Relative to the repository root.
     #[serde(default)]
-    pub learned: Option<String>,
+    pub keywords: Option<String>,
+    /// Match keywords without regard to case. A `# ignore-case` line in the
+    /// file also turns this on.
+    #[serde(default)]
+    pub keywords_ignore_case: bool,
+    /// Terms loaded from [`Self::keywords`]. Not part of `.symveil.toml`.
+    #[serde(skip, default)]
+    pub keyword_terms: Vec<String>,
+}
+
+/// Where learned rules come from.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LearnedSource {
+    /// Not set. Use `SYMVEIL_LEARNED` or the default user file.
+    #[default]
+    Auto,
+    /// Do not load a learned file.
+    Off,
+    /// Load this path.
+    Path(String),
+}
+
+impl LearnedSource {
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Path(path) => Some(path),
+            Self::Auto | Self::Off => None,
+        }
+    }
+}
+
+fn deserialize_learned<'de, D>(deserializer: D) -> Result<LearnedSource, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct LearnedVisitor;
+
+    impl<'de> Visitor<'de> for LearnedVisitor {
+        type Value = LearnedSource;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a path string or false")
+        }
+
+        fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if value {
+                Err(E::custom(
+                    "learned = true is not a path; omit the key or set learned = false",
+                ))
+            } else {
+                Ok(LearnedSource::Off)
+            }
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if value.is_empty() {
+                Err(E::custom("learned path is empty"))
+            } else {
+                Ok(LearnedSource::Path(value.to_string()))
+            }
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            self.visit_str(&value)
+        }
+    }
+
+    deserializer.deserialize_any(LearnedVisitor)
 }
 
 impl Default for RedactSection {
@@ -398,7 +482,10 @@ impl Default for RedactSection {
             username: None,
             pii: PiiSection::default(),
             names: NamesSection::default(),
-            learned: None,
+            learned: LearnedSource::Auto,
+            keywords: None,
+            keywords_ignore_case: false,
+            keyword_terms: Vec::new(),
         }
     }
 }
@@ -589,7 +676,7 @@ impl Config {
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        cfg.merge_discovered_learned(root)?;
+        cfg.apply_runtime_sources(root)?;
         Ok(cfg)
     }
 
@@ -616,11 +703,15 @@ impl Config {
 
     /// Path of the learned file this config would merge, if any source exists.
     pub fn learned_origin(&self, root: &Path) -> Option<LearnedOrigin> {
-        if let Some(configured) = &self.redact.learned {
-            return Some(LearnedOrigin {
-                path: resolve_path(root, configured),
-                configured: true,
-            });
+        match &self.redact.learned {
+            LearnedSource::Off => return None,
+            LearnedSource::Path(configured) => {
+                return Some(LearnedOrigin {
+                    path: resolve_path(root, configured),
+                    configured: true,
+                });
+            }
+            LearnedSource::Auto => {}
         }
         if let Some(path) = learned_env_path() {
             return Some(LearnedOrigin {
@@ -644,15 +735,49 @@ impl Config {
     /// `SYMVEIL_LEARNED`, else the user config file when it exists. Missing
     /// default path is not an error. Learn does not call this function.
     pub fn load_for(root: &Path, explicit: Option<&Path>) -> Result<Self> {
-        let mut cfg = if let Some(path) = explicit {
-            Self::load_file(path)?
-        } else if let Some(path) = discover(root) {
-            Self::load_file(&path)?
-        } else {
-            Self::default()
-        };
-        cfg.merge_discovered_learned(root)?;
+        let mut cfg = Self::load_unmerged(root, explicit)?;
+        cfg.apply_runtime_sources(root)?;
         Ok(cfg)
+    }
+
+    /// Read `.symveil.toml` without merging a learned file or a keyword list.
+    pub fn load_unmerged(root: &Path, explicit: Option<&Path>) -> Result<Self> {
+        if let Some(path) = explicit {
+            Self::load_file(path)
+        } else if let Some(path) = discover(root) {
+            Self::load_file(&path)
+        } else {
+            Ok(Self::default())
+        }
+    }
+
+    /// Merge learned rules, unless they are off, and load the keyword file.
+    pub fn apply_runtime_sources(&mut self, root: &Path) -> Result<()> {
+        self.merge_discovered_learned(root)?;
+        self.load_keywords(root)
+    }
+
+    /// Read the keyword file into [`RedactSection::keyword_terms`].
+    ///
+    /// The error names the path and not the terms.
+    pub fn load_keywords(&mut self, root: &Path) -> Result<()> {
+        let Some(path) = self.redact.keywords.clone() else {
+            self.redact.keyword_terms.clear();
+            return Ok(());
+        };
+        let full = resolve_path(root, &path);
+        if !full.is_file() {
+            anyhow::bail!("keywords file {} does not exist", full.display());
+        }
+        let text = std::fs::read_to_string(&full)
+            .with_context(|| format!("read keywords {}", full.display()))?;
+        let list =
+            crate::keywords::parse(&text).map_err(|err| anyhow!("{err} in {}", full.display()))?;
+        if list.ignore_case {
+            self.redact.keywords_ignore_case = true;
+        }
+        self.redact.keyword_terms = list.terms;
+        Ok(())
     }
 
     /// Merge a `learned.toml` document into this config.
@@ -751,7 +876,7 @@ impl Config {
             return Ok(());
         };
         if !path.is_file() {
-            if self.redact.learned.is_some() || learned_env_is_set() {
+            if self.redact.learned.path().is_some() || learned_env_is_set() {
                 anyhow::bail!("learned file {} does not exist", path.display());
             }
             return Ok(());
@@ -1345,6 +1470,17 @@ mod tests {
             loaded.config.redact.internal_domains,
             vec!["example".to_string()]
         );
+    }
+
+    #[test]
+    fn learned_false_skips_the_file_and_true_is_rejected() {
+        let cfg = Config::parse("[redact]\nlearned = false\ninternal_domains = []\n").unwrap();
+        assert!(cfg.redact.learned.is_off());
+        assert!(cfg.learned_origin(Path::new(".")).is_none());
+        let err = Config::parse("[redact]\nlearned = true\n").unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("learned = true"));
+        assert!(!text.contains("Exempla"));
     }
 
     #[test]
