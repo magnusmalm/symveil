@@ -117,7 +117,8 @@ proxy_pid=
 proxy_started=0
 reported=0
 
-# shellcheck disable=SC2317
+# Invoked from the EXIT trap. ShellCheck does not treat trap as a call.
+# shellcheck disable=SC2317,SC2329
 cleanup() {
   if [ -n "${proxy_pid:-}" ]; then
     # The proxy may have started a child. The process group is the proxy pid
@@ -128,7 +129,8 @@ cleanup() {
   fi
 }
 
-# shellcheck disable=SC2317
+# Invoked from on_exit. ShellCheck does not treat trap as a call.
+# shellcheck disable=SC2317,SC2329
 summarize() {
   awk '
     $0 ~ /method=/ && $0 ~ /path=\/v1\// && $0 ~ / proxied$/ {
@@ -176,7 +178,8 @@ summarize() {
   ' "$log"
 }
 
-# shellcheck disable=SC2317
+# Invoked from the EXIT trap. ShellCheck does not treat trap as a call.
+# shellcheck disable=SC2317,SC2329
 on_exit() {
   cleanup
   if [ "${proxy_started:-0}" -eq 1 ] && [ "${reported:-0}" -eq 0 ]; then
