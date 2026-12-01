@@ -3,12 +3,16 @@
 # Exits without starting the client when the proxy health check fails.
 # Does not print API keys or tokens, and does not set XAI_API_KEY.
 #
-# Sets GROK_CLI_CHAT_PROXY_BASE_URL to <origin>/v1. That is the base Grok uses
+# A non-unified grok still takes GROK_CLI_CHAT_PROXY_BASE_URL as <origin>/v1
 # for session-auth chat, the default session-title model, and auxiliary calls.
-# Also sets GROK_MODELS_LIST_URL to <origin>/v1/models and
-# GROK_REQUEST_COMPRESSION=0. No [model] base_url is required.
-# Compression stays off in the client so an encoding the proxy does not know
-# is not sent. The proxy still decodes zstd, gzip, deflate, and br.
+# Unified grok (version 2.x, `grok --version` contains [unified]) does not.
+# Its model calls are made by the agent-host daemon to https://api2.cursor.sh.
+# The stored login is not sent to a custom model endpoint. With XAI_API_KEY
+# already set, this script points GROK_AGENT_HOST_MODEL_ENDPOINT at the proxy.
+# That is API-key billing. Without that key the script exits and does not
+# start grok. Also sets GROK_MODELS_LIST_URL and GROK_REQUEST_COMPRESSION=0.
+# Compression stays off so an encoding the proxy does not know is not sent.
+# The proxy still decodes zstd, gzip, deflate, and br.
 # Remaining arguments are forwarded to grok.
 #
 # Point the proxy at https://cli-chat-proxy.grok.com (origin, no /v1).
@@ -26,5 +30,28 @@ symveil_prepare
 export GROK_CLI_CHAT_PROXY_BASE_URL="${symveil_proxy}/v1"
 export GROK_MODELS_LIST_URL="${symveil_proxy}/v1/models"
 export GROK_REQUEST_COMPRESSION=0
+
+grok_version=$(grok --version 2>&1 || true)
+# `[unified]` is literal. A case pattern would treat the brackets as a class.
+if printf '%s\n' "$grok_version" | grep -F '[unified]' >/dev/null 2>&1 \
+  || printf '%s\n' "$grok_version" | grep -E '^grok 2[.]' >/dev/null 2>&1; then
+  if [ -z "${XAI_API_KEY:-}" ]; then
+    echo "symveil-grok: this grok is the unified build." >&2
+    printf '%s\n' "$grok_version" >&2
+    echo "symveil-grok: subscription model calls are made by the agent-host daemon (xai-grok-agent-host.cjs) to https://api2.cursor.sh over its own transport, not through GROK_CLI_CHAT_PROXY_BASE_URL." >&2
+    echo "symveil-grok: the stored login is not sent to a custom model endpoint, and CURSOR_BACKEND_URL has to be https, so this HTTP proxy cannot carry the subscription session." >&2
+    echo "symveil-grok: closest option is API-key billing. Set XAI_API_KEY and GROK_DEFAULT_MODEL (or GROK_AGENT_HOST_INITIAL_MODEL) and run this script again. It then sets GROK_AGENT_HOST_MODEL_ENDPOINT to the proxy. The key is not printed." >&2
+    exit 1
+  fi
+  export GROK_AGENT_HOST_MODEL_ENDPOINT="${symveil_proxy}/v1"
+  if [ -z "${GROK_AGENT_HOST_INITIAL_MODEL:-}" ]; then
+    if [ -n "${GROK_DEFAULT_MODEL:-}" ]; then
+      export GROK_AGENT_HOST_INITIAL_MODEL="$GROK_DEFAULT_MODEL"
+    else
+      echo "symveil-grok: unified API path needs GROK_DEFAULT_MODEL or GROK_AGENT_HOST_INITIAL_MODEL. The daemon does not use the stored login on a model endpoint." >&2
+      exit 1
+    fi
+  fi
+fi
 
 exec grok "$@"

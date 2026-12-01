@@ -627,7 +627,7 @@ fn grok_smoke_times_out_and_keeps_a_filtered_log() {
     write_exe(&bin.join("timeout"), "#!/bin/sh\nexit 1\n");
     write_exe(
         &bin.join("grok"),
-        "#!/bin/sh\necho 'Authorization: Bearer synthetic-session-7f3a' >&2\nsleep 300\n",
+        "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then printf '%s\\n' 'grok 1.0.97 (test)'; exit 0; fi\necho 'Authorization: Bearer synthetic-session-7f3a' >&2\nsleep 300\n",
     );
     write_exe(
         &bin.join("symveil-capture"),
@@ -660,6 +660,12 @@ fn grok_smoke_times_out_and_keeps_a_filtered_log() {
     let kept = state.join("symveil/grok-smoke-last/grok.err");
     let kept_text = std::fs::read_to_string(&kept).unwrap_or_default();
     assert!(!kept_text.contains("synthetic-session-7f3a"), "{kept_text}");
+    let version =
+        std::fs::read_to_string(state.join("symveil/grok-smoke-last/grok.version")).unwrap();
+    assert!(version.contains("grok 1.0.97 (test)"), "{version}");
+    let status_text =
+        std::fs::read_to_string(state.join("symveil/grok-smoke-last/grok.status")).unwrap();
+    assert_eq!(status_text, "124\n", "{status_text}");
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&bin);
@@ -687,6 +693,7 @@ fn grok_smoke_counts_chat_completions_and_rejects_a_bypass() {
         &bin.join("grok"),
         &format!(
             r#"#!/bin/sh
+if [ "${{1:-}}" = "--version" ]; then printf '%s\n' 'grok 1.0.97 (test)'; exit 0; fi
 printf '%s\n' "$@" > "{}"
 base=${{GROK_CLI_CHAT_PROXY_BASE_URL:?}}
 curl -sS -o /dev/null --max-time 5 -X POST "$base/chat/completions" \
@@ -744,7 +751,7 @@ printf '%s\n' ok
 
     write_exe(
         &bin.join("grok"),
-        "#!/bin/sh\necho 'Authorization: Bearer synthetic-session-7f3a' >&2\nprintf '%s\\n' ok\n",
+        "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then printf '%s\\n' 'grok 1.0.97 (test)'; exit 0; fi\necho 'Authorization: Bearer synthetic-session-7f3a' >&2\nprintf '%s\\n' ok\nprintf '%s\\n' 'Authorization: Bearer synthetic-session-7f3a'\n",
     );
     let state = temp_dir("smoke-bypass-state");
     let mut bypass = Command::new(repo().join("scripts/grok-smoke.sh"));
@@ -772,10 +779,164 @@ printf '%s\n' ok
     let kept =
         std::fs::read_to_string(state.join("symveil/grok-smoke-last/grok.err")).unwrap_or_default();
     assert!(!kept.contains("synthetic-session-7f3a"), "{kept}");
+    let reply =
+        std::fs::read_to_string(state.join("symveil/grok-smoke-last/grok.out")).unwrap_or_default();
+    assert!(reply.contains("ok"), "{reply}");
+    assert!(!reply.contains("synthetic-session-7f3a"), "{reply}");
+    assert!(!reply.contains("Authorization"), "{reply}");
+    let status_text =
+        std::fs::read_to_string(state.join("symveil/grok-smoke-last/grok.status")).unwrap();
+    assert_eq!(status_text, "0\n", "{status_text}");
+    let version =
+        std::fs::read_to_string(state.join("symveil/grok-smoke-last/grok.version")).unwrap();
+    assert!(version.contains("grok 1.0.97 (test)"), "{version}");
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&bin);
     let _ = std::fs::remove_dir_all(&outside);
     let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn grok_smoke_refuses_unified_subscription_before_starting_grok() {
+    let home = temp_dir("smoke-unified-home");
+    let state = temp_dir("smoke-unified-state");
+    let bin = temp_dir("smoke-unified-bin");
+    let marker = bin.join("started");
+    write_exe(
+        &bin.join("grok"),
+        &format!(
+            r#"#!/bin/sh
+if [ "${{1:-}}" = "--version" ]; then
+  printf '%s\n' 'grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]'
+  exit 0
+fi
+printf '%s\n' started > "{}"
+"#,
+            marker.display()
+        ),
+    );
+    let outside = temp_dir("smoke-unified-cwd");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = Command::new(repo().join("scripts/grok-smoke.sh"));
+    cmd.current_dir(&outside)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &state)
+        .env("PATH", &path)
+        .env("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil"))
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env_remove("XAI_API_KEY");
+    let run = smoke_wait(&mut cmd, Duration::from_secs(20));
+    assert!(!run.status.success(), "{}", run.stderr);
+    assert!(run.stderr.contains("unified build"), "{}", run.stderr);
+    assert!(run.stderr.contains("api2.cursor.sh"), "{}", run.stderr);
+    assert!(run.stderr.contains("Closest option"), "{}", run.stderr);
+    assert!(!marker.exists(), "unified grok was started");
+    let version =
+        std::fs::read_to_string(state.join("symveil/grok-smoke-last/grok.version")).unwrap();
+    assert!(version.contains("[unified]"), "{version}");
+    let status_text =
+        std::fs::read_to_string(state.join("symveil/grok-smoke-last/grok.status")).unwrap();
+    assert_eq!(status_text, "not-run\n", "{status_text}");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&bin);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn grok_script_refuses_unified_without_an_api_key() {
+    let dir = temp_dir("launch-unified-refuse");
+    write_exe(
+        &dir.join("grok"),
+        r#"#!/bin/sh
+set -eu
+out=${CAPTURE:?}
+mkdir -p "${out}"
+if [ "${1:-}" = "--version" ]; then
+  printf '%s\n' 'grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]'
+  exit 0
+fi
+printf '%s\n' started > "${out}/started"
+"#,
+    );
+    let health = spawn_health(r#"{"status":"ok"}"#);
+    let origin = format!("http://127.0.0.1:{}", health.port);
+    let mut cmd = Command::new(repo().join("scripts/symveil-grok"));
+    cmd.args(["-p", "Explain this repo."])
+        .current_dir(repo())
+        .env("CAPTURE", &dir)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("SYMVEIL_PROXY", &origin)
+        .env_remove("XAI_API_KEY")
+        .env_remove("GROK_DEFAULT_MODEL")
+        .env_remove("GROK_AGENT_HOST_INITIAL_MODEL");
+    let output = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("stored login is not sent"), "{stderr}");
+    assert!(stderr.contains("api2.cursor.sh"), "{stderr}");
+    assert!(!stdout.contains(TOKEN), "{stdout}");
+    assert!(!stderr.contains(TOKEN), "{stderr}");
+    assert!(!dir.join("started").exists(), "unified grok was started");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grok_script_points_unified_api_key_at_the_proxy() {
+    let dir = temp_dir("launch-unified-api");
+    write_exe(
+        &dir.join("grok"),
+        r#"#!/bin/sh
+set -eu
+out=${CAPTURE:?}
+mkdir -p "${out}"
+if [ "${1:-}" = "--version" ]; then
+  printf '%s\n' 'grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]'
+  exit 0
+fi
+printf '%s\n' "${GROK_AGENT_HOST_MODEL_ENDPOINT:-}" > "${out}/endpoint"
+printf '%s\n' "${GROK_AGENT_HOST_INITIAL_MODEL:-}" > "${out}/model"
+printf '%s\n' "$@" > "${out}/args"
+"#,
+    );
+    let health = spawn_health(r#"{"status":"ok"}"#);
+    let origin = format!("http://127.0.0.1:{}", health.port);
+    let captured = run_script(
+        "symveil-grok",
+        &["-p", "Explain this repo."],
+        &[
+            ("SYMVEIL_PROXY", &origin),
+            ("GROK_DEFAULT_MODEL", "grok-test"),
+        ],
+        &dir,
+    );
+    assert_eq!(captured.status, 0, "stderr:\n{}", captured.stderr);
+    assert_no_token(&captured);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("endpoint")).unwrap(),
+        format!("{origin}/v1\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("model")).unwrap(),
+        "grok-test\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("args")).unwrap(),
+        "-p\nExplain this repo.\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const SMOKE_CAPTURE: &str = r#"#!/usr/bin/env python3

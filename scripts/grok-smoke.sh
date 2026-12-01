@@ -21,6 +21,7 @@ failed=0
 work=
 proxy_pid=
 capture_pid=
+grok_status=
 
 # grep -c on two files prints "file:count", so sum one file at a time.
 count_matches() {
@@ -75,6 +76,11 @@ summarize() {
   if [ -z "$work" ]; then
     return 0
   fi
+  if [ -f "$work/grok.version" ]; then
+    echo "grok-smoke: grok version:" >&2
+    filter_log "$work/grok.version" >&2
+  fi
+  echo "grok-smoke: grok exit: ${grok_status:-not-run}" >&2
   echo "grok-smoke: request lines (method, path, status only):" >&2
   # The proxied event is on stdout. The listening banner is on stderr.
   summarize_one "proxy stdout" "$work/proxy.out"
@@ -97,12 +103,18 @@ save_logs() {
   dest=${state_root}/symveil/grok-smoke-last
   mkdir -p "$dest"
   chmod 700 "${state_root}/symveil" "$dest"
-  for name in proxy.out proxy.err grok.err capture.err; do
+  for name in proxy.out proxy.err grok.err capture.err grok.version; do
     if [ -f "$work/$name" ]; then
       filter_log "$work/$name" > "$dest/$name"
       chmod 600 "$dest/$name"
     fi
   done
+  if [ -f "$work/reply.txt" ]; then
+    filter_log "$work/reply.txt" > "$dest/grok.out"
+    chmod 600 "$dest/grok.out"
+  fi
+  printf '%s\n' "${grok_status:-not-run}" > "$dest/grok.status"
+  chmod 600 "$dest/grok.status"
   echo "grok-smoke: logs kept in ${dest}" >&2
 }
 
@@ -306,6 +318,17 @@ if ! command -v grok >/dev/null 2>&1; then
   die "grok is not on PATH"
 fi
 
+grok --version > "$work/grok.version" 2>&1 || true
+echo "grok-smoke: grok version: $(filter_log "$work/grok.version")" >&2
+# `[unified]` is literal. A case pattern would treat the brackets as a class.
+if printf '%s\n' "$(cat "$work/grok.version")" | grep -F '[unified]' >/dev/null 2>&1 \
+  || printf '%s\n' "$(cat "$work/grok.version")" | grep -E '^grok 2[.]' >/dev/null 2>&1; then
+  if [ "$api" -eq 0 ]; then
+    die "this grok is the unified build. Subscription model calls are made by the agent-host daemon to https://api2.cursor.sh, not through the local proxy. The stored login is not sent to a custom model endpoint. Closest option: rerun with --api, XAI_API_KEY, and GROK_DEFAULT_MODEL. That is API-key billing, not the subscription session"
+  fi
+  echo "grok-smoke: unified build; the API path needs GROK_DEFAULT_MODEL so the daemon calls the proxy" >&2
+fi
+
 capture_bin=
 if [ -n "${SYMVEIL_CAPTURE:-}" ]; then
   capture_bin=$SYMVEIL_CAPTURE
@@ -429,6 +452,7 @@ else
 fi
 grok_status=$?
 set -e
+echo "grok-smoke: grok finished exit=${grok_status}" >&2
 
 if [ "$grok_status" -eq 124 ]; then
   die "grok timed out after ${timeout_secs}s"
