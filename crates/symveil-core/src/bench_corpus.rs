@@ -191,6 +191,7 @@ pub fn redact_section(profile: &Profile) -> RedactSection {
         learned: crate::config::LearnedSource::Auto,
         keywords: None,
         keywords_ignore_case: false,
+        drop_poisoned_thinking: false,
         keyword_terms: Vec::new(),
     }
 }

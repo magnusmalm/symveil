@@ -29,6 +29,7 @@ static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 const LOCAL_ONLY_NOTICE: &str = "LOCAL ONLY. Original values are shown on this machine. Do not copy this output into a chat, a ticket, or a commit.";
 
 const CODE_BINARY_PASS: &str = "binary_pass";
+const CODE_DROP_THINKING: &str = "drop_poisoned_thinking";
 const CODE_CONFIG_GIT: &str = "config_git";
 const CODE_LEARNED_GIT: &str = "learned_git";
 const CODE_LEARNED_INVALID: &str = "learned_invalid";
@@ -783,6 +784,13 @@ fn collect_warnings(facts: Facts<'_>) -> Vec<Warning> {
         warnings.push(Warning {
             code: CODE_PII_OFF.to_string(),
             message: "personal data detectors are off (email, phone, personnummer)".to_string(),
+        });
+    }
+    if cfg.redact.drop_poisoned_thinking {
+        warnings.push(Warning {
+            code: CODE_DROP_THINKING.to_string(),
+            message: "older assistant thinking blocks that contain a configured term are removed and not sent; the latest assistant turn is still refused"
+                .to_string(),
         });
     }
     if cfg.redact.names.terms.is_empty() {

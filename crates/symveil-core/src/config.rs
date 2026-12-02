@@ -388,9 +388,14 @@ pub struct RedactSection {
     #[serde(default)]
     pub keywords: Option<String>,
     /// Match keywords without regard to case. A `# ignore-case` line in the
-    /// file also turns this on.
+    /// file also turns this on. The proxy folds keyword case either way.
     #[serde(default)]
     pub keywords_ignore_case: bool,
+    /// Remove `thinking` blocks from older assistant turns when the text
+    /// contains a configured term. Off by default. The latest assistant turn
+    /// is still refused, because that thinking cannot be dropped.
+    #[serde(default)]
+    pub drop_poisoned_thinking: bool,
     /// Terms loaded from [`Self::keywords`]. Not part of `.symveil.toml`.
     #[serde(skip, default)]
     pub keyword_terms: Vec<String>,
@@ -489,6 +494,7 @@ impl Default for RedactSection {
             learned: LearnedSource::Auto,
             keywords: None,
             keywords_ignore_case: false,
+            drop_poisoned_thinking: false,
             keyword_terms: Vec::new(),
         }
     }

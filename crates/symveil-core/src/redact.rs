@@ -378,6 +378,11 @@ pub struct Engine {
     /// Field paths where a keyword or vault term sits in a value that is not
     /// redacted. The request is refused instead of forwarded.
     concealed_paths: Vec<String>,
+    /// When set, older assistant `thinking` blocks that contain a configured
+    /// term are removed instead of refusing the request. The latest assistant
+    /// turn is left alone: the API allows that omission only on earlier turns.
+    drop_poisoned_thinking: bool,
+    dropped_thinking: usize,
 }
 
 impl Engine {
@@ -418,9 +423,11 @@ impl Engine {
             maskers.push(Box::new(NameMasker::compile(&redact.names)?));
         }
         if !redact.keyword_terms.is_empty() {
-            maskers.push(Box::new(crate::keywords::KeywordMasker::new(
+            // Always the concealing collector. A different case, a short
+            // inflection, or the term at a `_` or camelCase edge is enough
+            // for the model to write the configured word into signed thinking.
+            maskers.push(Box::new(crate::keywords::KeywordMasker::concealing(
                 &redact.keyword_terms,
-                redact.keywords_ignore_case,
             )));
         }
         maskers.extend(extra);
@@ -435,6 +442,8 @@ impl Engine {
             binary_mode: BinaryMode::Block,
             binary_notes: Vec::new(),
             concealed_paths: Vec::new(),
+            drop_poisoned_thinking: redact.drop_poisoned_thinking,
+            dropped_thinking: 0,
         })
     }
 
@@ -481,13 +490,26 @@ impl Engine {
         self.apply(text, &selected)
     }
 
+    /// Thinking blocks removed by the last [`Engine::redact_bytes`] call.
+    pub fn dropped_thinking(&self) -> usize {
+        self.dropped_thinking
+    }
+
     pub fn redact_bytes(&mut self, body: &[u8]) -> Result<(Vec<u8>, Vec<Hit>)> {
         self.binary_notes.clear();
         self.concealed_paths.clear();
+        self.dropped_thinking = 0;
         if body.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
         if let Ok(mut value) = serde_json::from_slice::<Value>(body) {
+            self.dropped_thinking = self.drop_older_poisoned_thinking(&mut value);
+            if self.dropped_thinking > 0 {
+                tracing::warn!(
+                    dropped = self.dropped_thinking,
+                    "removed thinking blocks from older assistant turns that contained a configured term"
+                );
+            }
             // A document with no block action cannot produce a block hit, so
             // the extra plan() of every string only duplicates the walk below.
             if self.any_block_action() {
@@ -602,6 +624,68 @@ impl Engine {
             Value::Null | Value::Bool(_) | Value::Number(_) => {}
         }
         Ok(())
+    }
+
+    /// Older assistant thinking that already contains a configured term.
+    /// The latest assistant message is kept when it is the last message:
+    /// dropping that turn's thinking is not allowed. The plaintext is removed
+    /// here and is not forwarded.
+    fn drop_older_poisoned_thinking(&mut self, value: &mut Value) -> usize {
+        if !self.drop_poisoned_thinking {
+            return 0;
+        }
+        let Some(messages) = value.get_mut("messages").and_then(Value::as_array_mut) else {
+            return 0;
+        };
+        let last_assistant = messages
+            .iter()
+            .rposition(|message| message.get("role").and_then(Value::as_str) == Some("assistant"));
+        let protected = last_assistant.filter(|index| *index + 1 == messages.len());
+        let mut dropped = 0;
+        for (index, message) in messages.iter_mut().enumerate() {
+            if protected == Some(index) {
+                continue;
+            }
+            if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            dropped += self.drop_thinking_blocks(message);
+        }
+        dropped
+    }
+
+    fn drop_thinking_blocks(&mut self, message: &mut Value) -> usize {
+        let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            return 0;
+        };
+        let before = blocks.len();
+        let mut keep = Vec::with_capacity(blocks.len());
+        for block in blocks.drain(..) {
+            if self.poisoned_thinking_block(&block) {
+                continue;
+            }
+            keep.push(block);
+        }
+        let removed = before - keep.len();
+        if keep.is_empty() && removed > 0 {
+            keep.push(serde_json::json!({"type": "text", "text": ""}));
+        }
+        *blocks = keep;
+        removed
+    }
+
+    fn poisoned_thinking_block(&mut self, block: &Value) -> bool {
+        let Some(map) = block.as_object() else {
+            return false;
+        };
+        if map.get("type").and_then(Value::as_str) != Some("thinking") {
+            return false;
+        }
+        let Some(text) = map.get("thinking").and_then(Value::as_str) else {
+            return false;
+        };
+        let text = text.to_string();
+        self.sealed_leak(&text)
     }
 
     /// A keyword, or a vault term that is not a codename, in a field the
@@ -846,6 +930,7 @@ impl Engine {
             }
             index += 1;
         }
+        self.seal_keyword_splits_array(items, hits)?;
         Ok(())
     }
 
@@ -871,6 +956,136 @@ impl Engine {
                 }
             }
             index += 1;
+        }
+        Ok(())
+    }
+
+    /// A keyword split across adjacent strings is one word upstream. The AWS
+    /// boundary pass does not look for keywords, and a pair pass misses a
+    /// word broken into three blocks.
+    fn seal_keyword_splits_array(
+        &mut self,
+        items: &mut [Value],
+        hits: &mut Vec<Hit>,
+    ) -> Result<()> {
+        if !self.has_keywords() {
+            return Ok(());
+        }
+        let mut index = 0;
+        while index < items.len() {
+            if items[index].is_string() {
+                let start = index;
+                while index < items.len() && items[index].is_string() {
+                    index += 1;
+                }
+                if index - start >= 2 {
+                    let mut parts: Vec<String> = items[start..index]
+                        .iter()
+                        .map(|item| item.as_str().unwrap_or("").to_string())
+                        .collect();
+                    self.mask_keyword_run(&mut parts, hits)?;
+                    for (slot, part) in items[start..index].iter_mut().zip(parts) {
+                        *slot = Value::String(part);
+                    }
+                }
+                continue;
+            }
+            if chunk_text(&items[index]).is_some() {
+                let start = index;
+                while index < items.len() && chunk_text(&items[index]).is_some() {
+                    index += 1;
+                }
+                if index - start >= 2 {
+                    let mut parts: Vec<String> = items[start..index]
+                        .iter()
+                        .filter_map(chunk_text)
+                        .map(str::to_string)
+                        .collect();
+                    self.mask_keyword_run(&mut parts, hits)?;
+                    for (slot, part) in items[start..index].iter_mut().zip(parts) {
+                        set_chunk_text(slot, part);
+                    }
+                }
+                continue;
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn has_keywords(&self) -> bool {
+        self.maskers
+            .iter()
+            .any(|masker| masker.name() == "keywords")
+    }
+
+    fn mask_keyword_run(&mut self, parts: &mut [String], hits: &mut Vec<Hit>) -> Result<()> {
+        // A newline between blocks keeps `suffix` + `qvark` from gluing into
+        // one word, and the matcher still sees a keyword broken across blocks.
+        let mut concat = String::new();
+        let mut offsets = Vec::with_capacity(parts.len());
+        let mut ends = Vec::with_capacity(parts.len());
+        let mut markers = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            offsets.push(concat.len());
+            concat.push_str(part);
+            ends.push(concat.len());
+            if index + 1 != parts.len() {
+                markers.push(concat.len());
+                concat.push('\n');
+            }
+        }
+        let spans = self.plan(&concat);
+        let mut edits: Vec<Vec<(usize, usize, String)>> = vec![Vec::new(); parts.len()];
+        for span in spans {
+            if span.action != Action::Redact || span.rule.as_deref() != Some("keyword") {
+                continue;
+            }
+            let touched = (0..parts.len())
+                .filter(|index| span.start < ends[*index] && span.end > offsets[*index])
+                .count();
+            if touched < 2 {
+                continue;
+            }
+            let original = strip_markers(&concat, span.start, span.end, &markers);
+            if original.is_empty() {
+                continue;
+            }
+            let placeholder =
+                self.vault
+                    .assign(&original, Category::Identifier, Some("keyword".into()))?;
+            let mut placed = false;
+            for index in 0..parts.len() {
+                let part_start = offsets[index];
+                let part_end = ends[index];
+                if span.end <= part_start || span.start >= part_end {
+                    continue;
+                }
+                let local_start = span.start.max(part_start) - part_start;
+                let local_end = span.end.min(part_end) - part_start;
+                let replacement = if placed {
+                    String::new()
+                } else {
+                    placed = true;
+                    placeholder.clone()
+                };
+                edits[index].push((local_start, local_end, replacement));
+            }
+            hits.push(Hit {
+                original,
+                placeholder,
+                category: Category::Identifier,
+                rule: Some("keyword".into()),
+                action: Action::Redact,
+            });
+        }
+        for (part, mut part_edits) in parts.iter_mut().zip(edits) {
+            part_edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+            for (start, end, replacement) in part_edits {
+                if start <= end && part.is_char_boundary(start) && part.is_char_boundary(end) {
+                    part.replace_range(start..end, &replacement);
+                }
+            }
         }
         Ok(())
     }
@@ -1156,6 +1371,23 @@ impl Engine {
 /// would not.
 fn fragment_may_split(text: &str) -> bool {
     text.contains("AKIA") || text.contains('/') || text.contains('+')
+}
+
+fn strip_markers(text: &str, start: usize, end: usize, markers: &[usize]) -> String {
+    let mut out = String::new();
+    for (index, ch) in text.char_indices() {
+        if index < start {
+            continue;
+        }
+        if index >= end {
+            break;
+        }
+        if markers.contains(&index) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn chunk_text(value: &Value) -> Option<&str> {
@@ -2255,6 +2487,142 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains(term), "{text}");
+    }
+
+    /// Case, inflection, a `_` or camelCase edge, a newline, and a split
+    /// across two text blocks used to reach the model. Signed thinking then
+    /// echoed the configured word and the next request refused.
+    #[test]
+    fn qvark_variants_are_masked_before_they_reach_the_model() {
+        let term = "qvark";
+        let mut redactor = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec![term.into()],
+            ..RedactSection::default()
+        });
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "See Qvark, the qvarks, and qvark_init. myqvark stays."},
+                    {"type": "text", "text": "getQvark says qv\narks"},
+                    {"type": "text", "text": "prefix qv"},
+                    {"type": "text", "text": "ark suffix"},
+                    {"type": "text", "text": "q"},
+                    {"type": "text", "text": "va"},
+                    {"type": "text", "text": "rk"}
+                ]
+            }]
+        });
+        let (out, _) = redactor
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("myqvark"), "{text}");
+        let stripped = text.replace("myqvark", "");
+        assert!(!stripped.contains(term), "{text}");
+        assert!(!stripped.contains("Qvark"), "{text}");
+        assert!(!stripped.contains("qvarks"), "{text}");
+        assert!(!text.contains("qvark_init"), "{text}");
+        assert!(!text.contains("getQvark"), "{text}");
+        assert!(!text.contains("qv\narks"), "{text}");
+        let value: Value = serde_json::from_slice(text.as_bytes()).unwrap();
+        let blocks = value["messages"][0]["content"].as_array().unwrap();
+        let joined: String = blocks[2..]
+            .iter()
+            .map(|block| block["text"].as_str().unwrap_or(""))
+            .collect();
+        assert!(joined.contains("@@sv:"), "{joined}");
+        assert!(!joined.contains("qv"), "{joined}");
+        assert!(!joined.contains("ark"), "{joined}");
+
+        let mut short = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec!["tool".into()],
+            ..RedactSection::default()
+        });
+        let short_body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "use tool_use and the tool"}]
+        });
+        let (short_out, _) = short
+            .redact_bytes(&serde_json::to_vec(&short_body).unwrap())
+            .unwrap();
+        let short_text = String::from_utf8(short_out).unwrap();
+        assert!(short_text.contains("tool_use"), "{short_text}");
+        assert!(!short_text.contains("the tool"), "{short_text}");
+    }
+
+    #[test]
+    fn poisoned_thinking_is_refused_and_an_older_turn_can_be_dropped() {
+        let term = "qvark";
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("use {term}"), "signature": "sig-old"},
+                    {"type": "text", "text": "done"}
+                ]},
+                {"role": "user", "content": "next"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("again {term}"), "signature": "sig-new"},
+                    {"type": "text", "text": "still"}
+                ]}
+            ]
+        });
+        let mut refused = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec![term.into()],
+            ..RedactSection::default()
+        });
+        let err = refused
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("messages.1.content.0.thinking"), "{err}");
+        assert!(err.contains("messages.3.content.0.thinking"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let mut dropping = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec![term.into()],
+            drop_poisoned_thinking: true,
+            ..RedactSection::default()
+        });
+        let err = dropping
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(dropping.dropped_thinking(), 1);
+        assert!(err.contains("messages.3.content.0.thinking"), "{err}");
+        assert!(!err.contains("messages.1.content.0.thinking"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let older_only = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("use {term}"), "signature": "sig-old"},
+                    {"type": "text", "text": "done"}
+                ]},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        let (out, _) = dropping
+            .redact_bytes(&serde_json::to_vec(&older_only).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        let blocks = value["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        assert!(!String::from_utf8(out).unwrap().contains(term));
     }
 
     fn tool_token_ok(name: &str) -> bool {
