@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::config::{
-    discover, resolve_path, Action, BinaryMode, Config, LearnedCounts, LearnedOrigin,
+    discover, resolve_state_path, Action, BinaryMode, Config, LearnedCounts, LearnedOrigin,
     LearnedSource, PiiSection,
 };
 use crate::{build_engine, Hit, Vault};
@@ -442,7 +442,7 @@ pub fn startup_lines(root: &Path, cfg: &Config, config_path: Option<&Path>) -> S
     } else {
         read_learned(origin, None, None)
     };
-    let vault_mode = mode_of_file(&resolve_path(root, &cfg.proxy.vault));
+    let vault_mode = mode_of_file(&resolve_state_path(root, &cfg.proxy.vault));
     let warnings = collect_warnings(Facts {
         root,
         cfg,
@@ -506,8 +506,8 @@ pub fn inspect(request: &Request) -> Result<Report> {
     let learned = read_learned(origin, Some(&mut cfg), Some(&mut phases));
     cfg.load_keywords(&root)?;
     apply_overrides(&mut cfg, request);
-    let vault_path = resolve_path(&root, &cfg.proxy.vault);
-    let audit_path = resolve_path(&root, &cfg.proxy.audit_log);
+    let vault_path = resolve_state_path(&root, &cfg.proxy.vault);
+    let audit_path = resolve_state_path(&root, &cfg.proxy.audit_log);
     let files_started = Instant::now();
     let vault = file_state(&vault_path);
     let audit_log = file_state(&audit_path);
@@ -812,7 +812,7 @@ fn collect_warnings(facts: Facts<'_>) -> Vec<Warning> {
             }
         }
     }
-    let vault_path = resolve_path(root, &cfg.proxy.vault);
+    let vault_path = resolve_state_path(root, &cfg.proxy.vault);
     if let Some(mode) = vault_mode {
         if mode_looser_than_owner_rw(mode) {
             warnings.push(mode_warning(

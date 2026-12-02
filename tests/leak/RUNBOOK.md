@@ -46,6 +46,18 @@ Grok Build sends `content-encoding: zstd` unless `GROK_REQUEST_COMPRESSION=0`. S
 
 Claude Code 2.1.333 server-side auto-mode review sends action verdicts in the response stream. Those verdicts are altered or dropped through the proxy, and auto mode then breaks. Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` before starting Claude when you use auto mode. `scripts/symveil-up` sets that when the variable is unset and leaves an explicit value, including empty, alone.
 
+`scripts/symveil-up` writes the vault and the audit log under `SYMVEIL_STATE` (`vault.json`, `audit.jsonl`), not under the project. A copy already sitting at `<project>/.symveil/` is the old location. Stop the proxy before moving it. A current vault has an `id` in the JSON header, and the keychain account is that id, so the file still opens after the move. `vault.key`, if it is beside the vault, is the key file and has to move with it. `audit.jsonl` is not encrypted and is not tied to the key.
+
+```bash
+mv <project>/.symveil/vault.json "$SYMVEIL_STATE/vault.json"
+if [ -f <project>/.symveil/vault.key ]; then
+  mv <project>/.symveil/vault.key "$SYMVEIL_STATE/vault.key"
+fi
+mv <project>/.symveil/audit.jsonl "$SYMVEIL_STATE/audit.jsonl"
+```
+
+`python3 -c 'import json,sys; print("id" in json.load(open(sys.argv[1])))' <project>/.symveil/vault.json` prints `True` or `False` and does not print the vault. A file with no `id` is an older vault whose keychain account is a hash of the path. Open that file once at the old path with a build that still allows it, so the key is copied onto a new id, and only then move it. Do not start the new proxy against a vault that is still inside the project: it refuses to start.
+
 `scripts/symveil-claude` checks `GET /health` and exits without starting Claude Code when the proxy is down. It unsets `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` so the claude.ai subscription login is the credential, sets `ANTHROPIC_BASE_URL` to the proxy origin with no `/v1` suffix, turns off nonessential traffic, telemetry, error reporting, auto-updates, claude.ai MCP connectors, and artifact publishing, and passes `--strict-mcp-config`. The default origin is `http://127.0.0.1:8787`. `SYMVEIL_PORT`, `SYMVEIL_HOST`, and `SYMVEIL_PROXY` change it. `SYMVEIL_PROXY` is the origin, with no `/v1` suffix. The script does not print API keys or tokens. In Claude Code, `/status` should show that base URL and a claude.ai login method, not an API key line.
 
 ```bash

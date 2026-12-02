@@ -15,7 +15,7 @@
 //! the mock. Startup is process spawn until `GET /health` returns.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -437,7 +437,16 @@ impl Workspace {
 impl Drop for Workspace {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
+        let _ = std::fs::remove_dir_all(state_beside(&self.root));
     }
+}
+
+fn state_beside(root: &Path) -> PathBuf {
+    let name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("bench");
+    root.with_file_name(format!("{name}.symveil-state"))
 }
 
 fn symveil_bin() -> PathBuf {
@@ -475,9 +484,13 @@ fn spawn_proxy(workspace: &Workspace, upstream: &str) -> anyhow::Result<ProxyChi
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
+    let state = state_beside(&workspace.root);
+    std::fs::create_dir_all(&state)?;
     command
+        .current_dir(&workspace.root)
         .env("HOME", &workspace.home)
         .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("SYMVEIL_STATE", &state)
         .env("RUST_LOG", "symveil=error")
         .args([
             "proxy",

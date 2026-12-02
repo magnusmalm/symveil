@@ -19,6 +19,7 @@ set -eu
 
 failed=0
 work=
+state=
 proxy_pid=
 capture_pid=
 grok_status=
@@ -135,6 +136,9 @@ cleanup() {
   if [ -n "$capture_pid" ]; then
     kill "$capture_pid" 2>/dev/null || true
     wait "$capture_pid" 2>/dev/null || true
+  fi
+  if [ -n "$state" ]; then
+    rm -rf "$state"
   fi
   if [ -n "$work" ]; then
     rm -rf "$work"
@@ -388,6 +392,10 @@ else
   upstream_base=https://api.x.ai
 fi
 
+# The vault must not land in this temp project. The proxy refuses that.
+state=$(mktemp -d "${TMPDIR:-/tmp}/grok-smoke-state.XXXXXX")
+chmod 700 "$state"
+export SYMVEIL_STATE="$state"
 # The proxied line (method, path, status) is written to stdout.
 NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info "$symveil_bin" proxy \
   --repo "$work" \

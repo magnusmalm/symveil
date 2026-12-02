@@ -14,7 +14,7 @@ use symveil::build_engine;
 #[cfg(feature = "identifiers")]
 use symveil::category::Category;
 use symveil::check;
-use symveil::config::{resolve_path, Action, Config, LearnedSource};
+use symveil::config::{path_is_inside, resolve_state_path, Action, Config, LearnedSource};
 use symveil::proxy::{self, AppState};
 use symveil::redact::{self as policy, Hit};
 use symveil::vault::Vault;
@@ -305,8 +305,44 @@ fn load_context(repo: &Path, config: Option<&Path>) -> Result<(PathBuf, Config)>
     Ok((root, cfg))
 }
 
+/// Refuse a vault or audit file the proxied agent can read.
+///
+/// The project is `--repo`. The working directory is the same directory when
+/// `symveil-up` launches the proxy. A working directory that merely contains
+/// the project (a launch from `$HOME` with `--repo ~/src/project`) is not
+/// itself forbidden: only the project tree is, so `SYMVEIL_STATE` can live
+/// under the home directory.
+fn refuse_state_inside_project(kind: &str, path: &Path, project: &Path) -> Result<()> {
+    let project = anchor_dir(project);
+    let cwd = std::env::current_dir()
+        .map(|dir| anchor_dir(&dir))
+        .unwrap_or_else(|_| project.clone());
+    let resolved = anchor_dir(path);
+    let in_project = path_is_inside(&resolved, &project);
+    let cwd_contains_project = cwd != project && path_is_inside(&project, &cwd);
+    let in_cwd = !cwd_contains_project && path_is_inside(&resolved, &cwd);
+    if !in_project && !in_cwd {
+        return Ok(());
+    }
+    let (label, dir) = if in_cwd {
+        ("working directory", &cwd)
+    } else {
+        ("project directory", &project)
+    };
+    anyhow::bail!(
+        "refusing to start: {kind} {} is inside the {label} {}. The proxied agent can read files there. Set SYMVEIL_STATE to a directory outside that tree, or set an absolute {kind} path outside it.",
+        resolved.display(),
+        dir.display()
+    )
+}
+
+fn anchor_dir(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn open_vault(root: &Path, cfg: &Config) -> Result<Vault> {
-    let vault_path = resolve_path(root, &cfg.proxy.vault);
+    let vault_path = resolve_state_path(root, &cfg.proxy.vault);
+    refuse_state_inside_project("vault", &vault_path, root)?;
     if vault_path.exists() {
         return Vault::load(&vault_path);
     }
@@ -340,7 +376,8 @@ fn open_vault(root: &Path, cfg: &Config) -> Result<Vault> {
 #[cfg(feature = "identifiers")]
 fn cmd_index(args: IndexArgs) -> Result<()> {
     let (root, cfg) = load_context(&args.repo, args.config.as_deref())?;
-    let vault_path = resolve_path(&root, &cfg.proxy.vault);
+    let vault_path = resolve_state_path(&root, &cfg.proxy.vault);
+    refuse_state_inside_project("vault", &vault_path, &root)?;
     let report = index_repo(
         &root,
         &cfg,
@@ -459,15 +496,18 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
         cfg.proxy.anthropic_base = base;
     }
 
-    let vault_path = resolve_path(&root, &cfg.proxy.vault);
+    let vault_path = resolve_state_path(&root, &cfg.proxy.vault);
+    let audit_path = resolve_state_path(&root, &cfg.proxy.audit_log);
+    // Before either file is created. A vault inside the project is readable
+    // by the agent being proxied.
+    refuse_state_inside_project("vault", &vault_path, &root)?;
+    refuse_state_inside_project("audit log", &audit_path, &root)?;
     let vault = open_vault(&root, &cfg)?;
     let entries = vault.len();
     let key_line = vault.key_location_line();
     let mut engine = build_engine(vault, &cfg.redact)?;
     engine.set_binary_mode(cfg.binary.mode);
     engine.save_if_dirty()?;
-
-    let audit_path = resolve_path(&root, &cfg.proxy.audit_log);
     let audit = if cfg.proxy.audit_buffered {
         AuditLog::open_buffered(&audit_path)?
     } else {

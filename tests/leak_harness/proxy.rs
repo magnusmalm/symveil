@@ -82,8 +82,11 @@ pub fn spawn_proxy(
     home: &Path,
 ) -> Result<Proxy> {
     std::fs::create_dir_all(home)?;
+    let state = outside_state(repo);
+    std::fs::create_dir_all(&state)?;
     let mut command = Command::new(bin);
     scrub(&mut command, home);
+    command.current_dir(repo).env("SYMVEIL_STATE", &state);
     let mut child = command
         .args([
             "proxy",
@@ -150,8 +153,11 @@ pub fn redact_stdin(
     input: &[u8],
 ) -> Result<RedactOutput> {
     std::fs::create_dir_all(home)?;
+    let state = outside_state(repo);
+    std::fs::create_dir_all(&state)?;
     let mut command = Command::new(bin);
     scrub(&mut command, home);
+    command.current_dir(repo).env("SYMVEIL_STATE", &state);
     let mut child = command
         .args([
             "redact",
@@ -310,6 +316,14 @@ fn sse_text(body: &str) -> String {
         }
     }
     out
+}
+
+fn outside_state(repo: &Path) -> PathBuf {
+    let name = repo
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo");
+    repo.with_file_name(format!("{name}.symveil-state"))
 }
 
 fn scrub(cmd: &mut Command, home: &Path) {

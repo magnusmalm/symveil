@@ -1,7 +1,8 @@
 #!/bin/sh
 # Start a keyword-mode proxy, then Claude Code in the current directory.
-# The current directory is the project. The state directory holds keywords.txt
-# and the proxy log. This script does not print keyword terms or request bodies.
+# The current directory is the project. The state directory holds keywords.txt,
+# the proxy log, vault.json, and audit.jsonl. Those last two are not written
+# into the project. This script does not print keyword terms or request bodies.
 #
 # Usage: SYMVEIL_STATE=DIR scripts/symveil-up [claude args...]
 #        scripts/symveil-up DIR [claude args...]
@@ -48,6 +49,12 @@ case $cwd in
     die "refusing to run inside the state directory"
     ;;
 esac
+case $state in
+  "$cwd"|"$cwd"/*)
+    die "state directory is inside the working directory. Put SYMVEIL_STATE outside the project so the agent cannot read the vault."
+    ;;
+esac
+export SYMVEIL_STATE="$state"
 
 port=${SYMVEIL_PORT:-8787}
 case $port in

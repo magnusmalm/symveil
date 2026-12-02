@@ -34,6 +34,8 @@ fn default_timeout() -> u64 {
 }
 
 fn default_audit() -> String {
+    // Historical name. `resolve_state_path` does not join this onto the
+    // project when `SYMVEIL_STATE` is set.
     ".symveil/audit.jsonl".to_string()
 }
 
@@ -50,6 +52,8 @@ fn default_home_paths() -> bool {
 }
 
 fn default_vault() -> String {
+    // Historical name. `resolve_state_path` does not join this onto the
+    // project when `SYMVEIL_STATE` is set.
     ".symveil/vault.json".to_string()
 }
 
@@ -938,9 +942,150 @@ pub fn resolve_path(root: &Path, configured: &str) -> PathBuf {
     }
 }
 
+/// `SYMVEIL_STATE` when it is set to a non-empty path.
+pub fn state_dir_from_env() -> Option<PathBuf> {
+    let value = std::env::var_os("SYMVEIL_STATE")?;
+    if value.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+/// Name used under `SYMVEIL_STATE`.
+///
+/// The built-in defaults are `.symveil/vault.json` and `.symveil/audit.jsonl`.
+/// Those land at the top of the state directory (`vault.json`, `audit.jsonl`),
+/// next to `keywords.txt` and `proxy.log`. Any other relative path keeps its
+/// relative components, still under the state directory.
+pub fn state_file_name(configured: &str) -> PathBuf {
+    match configured {
+        ".symveil/vault.json" => PathBuf::from("vault.json"),
+        ".symveil/audit.jsonl" => PathBuf::from("audit.jsonl"),
+        other => PathBuf::from(other),
+    }
+}
+
+/// Resolve a vault or audit path.
+///
+/// An absolute path is kept. When `SYMVEIL_STATE` is set, a relative path is
+/// placed in that directory ([`state_file_name`]). Otherwise a relative path
+/// is joined to `root`, the project. The proxy refuses to start when the
+/// result is inside the project or the working directory.
+pub fn resolve_state_path(root: &Path, configured: &str) -> PathBuf {
+    let path = PathBuf::from(configured);
+    if path.is_absolute() {
+        return path;
+    }
+    if let Some(state) = state_dir_from_env() {
+        return state.join(state_file_name(configured));
+    }
+    root.join(path)
+}
+
+/// Whether `path` is `dir` or a file inside it.
+///
+/// Missing suffixes are kept after the longest existing ancestor is
+/// canonicalized, so a vault that has not been created yet is still judged
+/// against the project directory.
+pub fn path_is_inside(path: &Path, dir: &Path) -> bool {
+    let path = anchor_path(path);
+    let dir = anchor_path(dir);
+    path.starts_with(&dir)
+}
+
+fn anchor_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    };
+    let mut missing = Vec::new();
+    let mut cursor = absolute;
+    loop {
+        if cursor.exists() {
+            let Ok(base) = cursor.canonicalize() else {
+                break;
+            };
+            let mut out = base;
+            for part in missing.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cursor.file_name().map(|name| name.to_os_string()) else {
+            break;
+        };
+        missing.push(name);
+        if !cursor.pop() {
+            break;
+        }
+    }
+    absolute_fallback(path)
+}
+
+fn absolute_fallback(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_defaults_use_the_file_name() {
+        assert_eq!(
+            state_file_name(".symveil/vault.json"),
+            PathBuf::from("vault.json")
+        );
+        assert_eq!(
+            state_file_name(".symveil/audit.jsonl"),
+            PathBuf::from("audit.jsonl")
+        );
+        assert_eq!(
+            state_file_name("custom/vault.json"),
+            PathBuf::from("custom/vault.json")
+        );
+    }
+
+    #[test]
+    fn an_absolute_state_path_is_kept() {
+        let path = resolve_state_path(Path::new("/project"), "/var/lib/symveil/vault.json");
+        assert_eq!(path, PathBuf::from("/var/lib/symveil/vault.json"));
+    }
+
+    #[test]
+    fn a_vault_under_a_directory_is_inside_it_and_a_sibling_is_not() {
+        let dir = std::env::temp_dir().join(format!(
+            "symveil-inside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = dir.join(".symveil").join("vault.json");
+        assert!(path_is_inside(&vault, &dir));
+        let name = dir.file_name().unwrap().to_string_lossy();
+        let sibling = dir.with_file_name(format!("{name}-state"));
+        assert!(!path_is_inside(&sibling.join("vault.json"), &dir));
+        assert!(!path_is_inside(
+            &dir.with_file_name(format!("{name}-extra"))
+                .join("vault.json"),
+            &dir
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn partial_proxy_section_keeps_defaults() {

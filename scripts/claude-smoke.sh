@@ -14,6 +14,7 @@ set -eu
 
 failed=0
 work=
+state=
 proxy_pid=
 capture_pid=
 claude_status=
@@ -132,6 +133,9 @@ cleanup() {
   if [ -n "$capture_pid" ]; then
     kill "$capture_pid" 2>/dev/null || true
     wait "$capture_pid" 2>/dev/null || true
+  fi
+  if [ -n "$state" ]; then
+    rm -rf "$state"
   fi
   if [ -n "$work" ]; then
     rm -rf "$work"
@@ -302,6 +306,10 @@ PY
   if [ -z "$mock_url" ]; then
     die "synthetic upstream did not listen"
   fi
+  # The vault must not land in this temp project. The proxy refuses that.
+  state=$(mktemp -d "${TMPDIR:-/tmp}/claude-smoke-state.XXXXXX")
+  chmod 700 "$state"
+  export SYMVEIL_STATE="$state"
   NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info "$symveil_bin" proxy \
     --repo "$work" \
     --config "$work/symveil.toml" \
@@ -432,6 +440,12 @@ if [ -z "$capture_url" ]; then
 fi
 echo "claude-smoke: capture listening ${capture_url}" >&2
 
+# The vault must not land in this temp project. The proxy refuses that.
+if [ -z "$state" ]; then
+  state=$(mktemp -d "${TMPDIR:-/tmp}/claude-smoke-state.XXXXXX")
+  chmod 700 "$state"
+  export SYMVEIL_STATE="$state"
+fi
 # The proxied line (method, path, status) is written to stdout.
 # OpenAI base is a dead port so a stray /v1/models call is not a model 200.
 NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info "$symveil_bin" proxy \
