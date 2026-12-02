@@ -1010,7 +1010,9 @@ fn restore_tree(
 /// Objects the request walker does not redact, so a restored secret would be
 /// echoed upstream on the next turn.
 fn sealed_response_type(ty: &str) -> bool {
-    matches!(ty, "thinking" | "redacted_thinking")
+    // Compaction content is signed. Restoring a placeholder inside it would
+    // hand the client the real term, and the next thinking block can quote it.
+    matches!(ty, "thinking" | "redacted_thinking" | "compaction")
 }
 
 fn sealed_delta(kind: &str) -> bool {
@@ -1600,6 +1602,20 @@ mod tests {
         assert_eq!(content[5]["content"][0]["text"], "note zephyrmarkerqq");
         assert!(restored >= 3, "{restored}");
 
+        let compaction = serde_json::json!({
+            "type": "compaction",
+            "content": format!("summary {ph}"),
+            "signature": "sig-compaction"
+        });
+        let (out, _, _) =
+            restore_response_body(&serde_json::to_vec(&compaction).unwrap(), &map, false);
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["content"], format!("summary {ph}"));
+        assert!(!out
+            .windows(b"zephyrmarkerqq".len())
+            .any(|window| window == b"zephyrmarkerqq"));
+        assert_eq!(value["signature"], "sig-compaction");
+
         let sse = format!(
             "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"see {ph}\",\"reasoning_content\":\"think {ph}\"}}}}]}}\n\n\
              data: {{\"type\":\"response.output_text.delta\",\"delta\":\"out {ph}\"}}\n\n\
@@ -1612,6 +1628,42 @@ mod tests {
         assert!(body.contains("out zephyrmarkerqq"), "{body}");
         assert!(body.contains(&format!("sum {ph}")), "{body}");
         assert!(!body.contains("sum zephyrmarkerqq"), "{body}");
+    }
+
+    #[test]
+    fn qvark_placeholder_is_not_restored_in_thinking_or_compaction() {
+        let mut vault = Vault::ephemeral();
+        let ph = vault
+            .assign("qvark", Category::Identifier, Some("keyword".into()))
+            .unwrap();
+        let map = vault.restore_map();
+        let message = serde_json::json!({
+            "content": [
+                {"type": "thinking", "thinking": format!("consider {ph}"), "signature": "sig"},
+                {"type": "redacted_thinking", "data": ph},
+                {"type": "compaction", "content": format!("summary {ph}"), "signature": "sig-c"}
+            ]
+        });
+        let (out, _, _) =
+            restore_response_body(&serde_json::to_vec(&message).unwrap(), &map, false);
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["content"][0]["thinking"], format!("consider {ph}"));
+        assert_eq!(value["content"][1]["data"], ph);
+        assert_eq!(value["content"][2]["content"], format!("summary {ph}"));
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("consider qvark"), "{text}");
+        assert!(!text.contains("summary qvark"), "{text}");
+        let sse = format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": format!("also {ph}")}
+            })
+        );
+        let (body, _) = feed(&map, &sse, 1);
+        assert!(body.contains(&format!("also {ph}")), "{body}");
+        assert!(!body.contains("also qvark"), "{body}");
     }
 
     #[test]

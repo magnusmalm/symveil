@@ -108,6 +108,7 @@ fn redact_schema() -> Schema {
         ("learned", Schema::Any),
         ("keywords", Schema::Any),
         ("keywords_ignore_case", Schema::Any),
+        ("drop_poisoned_thinking", Schema::Any),
     ])
 }
 
