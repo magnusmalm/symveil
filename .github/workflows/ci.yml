@@ -12,6 +12,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      # aws-lc-sys (rustls provider for the upstream client) builds with CMake.
+      - name: cmake for aws-lc-sys
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y cmake
+          fi
       - name: fmt
         run: cargo fmt --all --check
       - name: clippy
@@ -33,6 +40,10 @@ jobs:
           fi
       - name: test
         run: cargo test --workspace --locked -- --skip leak_measurement
+      # Local handshake only. The server accepts only X25519MLKEM768, so a
+      # client that lists the hybrid and then negotiates X25519 fails.
+      - name: negotiate X25519MLKEM768
+        run: cargo test -p symveil-core --locked --lib upstream_kx_ -- --test-threads=1 --nocapture
       # Fails while a gated canary still reaches the mock. The Markdown
       # report in the log is the measurement. Do not skip the test to make it green.
       - name: leak test
@@ -46,5 +57,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # aws-lc-sys (rustls provider for the upstream client) builds with CMake.
+      - name: cmake for aws-lc-sys
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y cmake
+          fi
       - name: quick bench
         run: scripts/bench.sh --quick

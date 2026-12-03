@@ -134,6 +134,10 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 
 Override the upstream origin with `--openai-base` or `--anthropic-base` (no trailing `/v1`). `GET /health` returns `{"status":"ok"}`.
 
+## Upstream TLS
+
+The proxy's upstream client is reqwest with rustls and the aws-lc-rs provider. The first key-exchange group offered to `api.anthropic.com` and `api.openai.com` is the hybrid `X25519MLKEM768`. Classical `X25519`, `secp256r1`, and `secp384r1` remain when a server does not select the hybrid. Certificate checks use the Mozilla root set compiled into the binary, the same roots the previous rustls client used. Invalid certificates and hostnames are rejected.
+
 ## Launch scripts
 
 `scripts/symveil-claude` and `scripts/symveil-grok` start the client only after `GET /health` on the local proxy returns `{"status":"ok"}`. If that check fails, or `curl` cannot read the URL, the script exits and does not start the client. The scripts do not print API keys or tokens.
