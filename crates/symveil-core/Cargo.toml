@@ -44,7 +44,11 @@ zstd = "0.13"
 
 [dev-dependencies]
 criterion = "0.5"
+# Test-only certificate for the hybrid-handshake test. aws-lc-rs, not ring.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+# Wraps the same rustls the proxy already uses. No ring feature.
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 
 [[bench]]
 name = "mask"

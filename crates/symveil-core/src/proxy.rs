@@ -104,47 +104,83 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// rustls config for the upstream Anthropic and OpenAI connections.
-///
-/// The first key-exchange group is hybrid X25519MLKEM768. X25519,
-/// secp256r1, and secp384r1 stay after it so a server that does not select
-/// the hybrid can still complete the handshake. Roots are the Mozilla set
-/// compiled into the binary, checked with the default webpki verifier.
-/// Invalid certificates and hostnames are not accepted.
-fn upstream_tls_config() -> Result<rustls::ClientConfig> {
+fn upstream_crypto_provider() -> rustls::crypto::CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // Hybrid first. Classical groups stay so a server that does not select
+    // X25519MLKEM768 can still complete the handshake.
     provider.kx_groups = vec![
         rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
         rustls::crypto::aws_lc_rs::kx_group::X25519,
         rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
         rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
     ];
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    provider
+}
+
+/// rustls config for one root set, with the upstream groups, versions, and ALPN.
+///
+/// Callers choose the roots. The release path passes the Mozilla set.
+/// Invalid certificates and hostnames are still rejected by the default
+/// webpki verifier. This function does not install a custom verifier.
+fn client_config_from_roots(roots: rustls::RootCertStore) -> Result<rustls::ClientConfig> {
     if roots.is_empty() {
-        anyhow::bail!("Mozilla webpki roots were not loaded");
+        anyhow::bail!("no TLS roots were loaded");
     }
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
-        .context("select TLS versions")?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(upstream_crypto_provider()))
+            .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+            .context("select TLS versions")?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     // A preconfigured config does not inherit reqwest's ALPN list. Without
     // these, the upstream connection stays on HTTP/1.1.
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }
 
-pub fn build_client(timeout_secs: u64) -> Result<reqwest::Client> {
+/// rustls config for the upstream Anthropic and OpenAI connections.
+///
+/// Roots are the Mozilla set compiled into the binary.
+fn upstream_tls_config() -> Result<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if roots.is_empty() {
+        anyhow::bail!("Mozilla webpki roots were not loaded");
+    }
+    client_config_from_roots(roots)
+}
+
+fn client_from_tls_config(
+    timeout_secs: u64,
+    config: rustls::ClientConfig,
+) -> Result<reqwest::Client> {
     // gzip/brotli/zstd features stay off. A compressed upstream body has to
     // remain compressed so the Content-Encoding check below can refuse it.
     let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
-        .tls_backend_preconfigured(upstream_tls_config()?);
+        .tls_backend_preconfigured(config);
     if timeout_secs > 0 {
         builder = builder.timeout(std::time::Duration::from_secs(timeout_secs));
     }
     builder.build().context("build HTTP client")
+}
+
+pub fn build_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    client_from_tls_config(timeout_secs, upstream_tls_config()?)
+}
+
+/// Same builder as [`build_client`], trusting only `root`.
+///
+/// `cfg(test)` keeps this out of the release binary. There is no runtime
+/// switch that can point the shipping client at a different root.
+#[cfg(test)]
+fn build_client_trusting_only(
+    timeout_secs: u64,
+    root: rustls::pki_types::CertificateDer<'static>,
+) -> Result<reqwest::Client> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(root).context("test root is not a trust anchor")?;
+    client_from_tls_config(timeout_secs, client_config_from_roots(roots)?)
 }
 
 async fn health() -> Response {
@@ -787,6 +823,189 @@ mod tests {
         // Building the client downcasts this config onto reqwest's rustls.
         // A version mismatch fails here. No socket is opened.
         build_client(0).unwrap();
+    }
+
+    /// Self-signed CA and a leaf for 127.0.0.1. The CA is the only trust
+    /// anchor the test client is given. Nothing here is a production root.
+    fn test_cert() -> (
+        rustls::pki_types::CertificateDer<'static>,
+        rustls::pki_types::CertificateDer<'static>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "symveil-test-ca");
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let mut leaf_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        leaf_params.subject_alt_names = vec![rcgen::SanType::IpAddress(IpAddr::V4(Ipv4Addr::new(
+            127, 0, 0, 1,
+        )))];
+        leaf_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "symveil-test");
+        leaf_params.is_ca = rcgen::IsCa::NoCa;
+        let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+
+        let root = ca.der().clone();
+        let leaf_der = leaf.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
+        );
+        (root, leaf_der, key)
+    }
+
+    fn server_config_for_group(
+        group: &'static dyn rustls::crypto::SupportedKxGroup,
+        leaf: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> rustls::ServerConfig {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![group];
+        let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf], key)
+            .unwrap();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config
+    }
+
+    async fn answer_http(
+        mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    ) -> Result<rustls::NamedGroup, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let group = tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .ok_or_else(|| "handshake finished without a key-exchange group".to_string())?
+            .name();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = tls.read(&mut tmp).await.map_err(|err| err.to_string())?;
+            if n == 0 {
+                return Err("client closed before the request headers".to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+            if buf.len() > 16 * 1024 {
+                return Err("request headers too large".to_string());
+            }
+        }
+        tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await
+            .map_err(|err| err.to_string())?;
+        tls.shutdown().await.map_err(|err| err.to_string())?;
+        Ok(group)
+    }
+
+    /// Listen on 127.0.0.1. `only_group` is the server's entire key-exchange
+    /// list. The task accepts up to `attempts` handshakes and returns the
+    /// group from the first one that finishes.
+    async fn negotiate_one(
+        only_group: &'static dyn rustls::crypto::SupportedKxGroup,
+        attempts: usize,
+    ) -> (
+        reqwest::Client,
+        String,
+        tokio::task::JoinHandle<Result<rustls::NamedGroup, String>>,
+    ) {
+        let (root, leaf, key) = test_cert();
+        let config = server_config_for_group(only_group, leaf, key);
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // A rejected handshake is remembered. The first one that
+            // finishes returns the group the server selected.
+            let mut last_err = String::from("no handshake");
+            for _ in 0..attempts {
+                let (tcp, _) = listener.accept().await.map_err(|err| err.to_string())?;
+                match acceptor.accept(tcp).await {
+                    Ok(tls) => return answer_http(tls).await,
+                    Err(err) => last_err = err.to_string(),
+                }
+            }
+            Err(last_err)
+        });
+        let client = build_client_trusting_only(5, root).unwrap();
+        (client, format!("https://127.0.0.1:{port}/"), server)
+    }
+
+    #[tokio::test]
+    async fn upstream_kx_negotiates_x25519mlkem768() {
+        let (client, url, server) =
+            negotiate_one(rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768, 2).await;
+        let wrong_host = url.replace("127.0.0.1", "localhost");
+        let wrong = client
+            .get(&wrong_host)
+            .send()
+            .await
+            .expect_err("a cert for 127.0.0.1 must not match localhost");
+        let wrong_msg = format!("{wrong:?}");
+        assert!(
+            wrong_msg.contains("NotValidForName") || wrong_msg.contains("InvalidCertificate"),
+            "hostname verification did not fail the handshake: {wrong_msg}"
+        );
+        let response = client
+            .get(&url)
+            .send()
+            .await
+            .expect("hybrid-only server rejected the upstream client");
+        assert_eq!(response.status(), 200);
+        let body = response.text().await.expect("read body");
+        assert_eq!(body, "ok");
+        let group = server.await.unwrap().expect("server handshake");
+        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[tokio::test]
+    async fn upstream_kx_rejects_unoffered_group() {
+        let offered: Vec<_> = upstream_tls_config()
+            .unwrap()
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert!(
+            !offered.contains(&rustls::NamedGroup::MLKEM768),
+            "the negative server must use a group the client does not offer: {offered:?}"
+        );
+        let (client, url, server) =
+            negotiate_one(rustls::crypto::aws_lc_rs::kx_group::MLKEM768, 1).await;
+        let client_err = client
+            .get(&url)
+            .send()
+            .await
+            .expect_err("handshake should fail");
+        let server_err = server
+            .await
+            .unwrap()
+            .expect_err("server should reject the handshake");
+        let client_msg = format!("{client_err:?}");
+        assert!(
+            !client_msg
+                .to_ascii_lowercase()
+                .contains("connection refused"),
+            "server was not reached: {client_msg}"
+        );
+        assert!(
+            server_err.contains("NoKxGroupsInCommon"),
+            "expected no shared key-exchange group: {server_err}"
+        );
     }
 
     #[test]

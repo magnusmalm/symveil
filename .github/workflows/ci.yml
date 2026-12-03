@@ -40,6 +40,10 @@ jobs:
           fi
       - name: test
         run: cargo test --workspace --locked -- --skip leak_measurement
+      # Local handshake only. The server accepts only X25519MLKEM768, so a
+      # client that lists the hybrid and then negotiates X25519 fails.
+      - name: negotiate X25519MLKEM768
+        run: cargo test -p symveil-core --locked --lib upstream_kx_ -- --test-threads=1 --nocapture
       # Fails while a gated canary still reaches the mock. The Markdown
       # report in the log is the measurement. Do not skip the test to make it green.
       - name: leak test
