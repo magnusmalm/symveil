@@ -104,11 +104,43 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// rustls config for the upstream Anthropic and OpenAI connections.
+///
+/// The first key-exchange group is hybrid X25519MLKEM768. X25519,
+/// secp256r1, and secp384r1 stay after it so a server that does not select
+/// the hybrid can still complete the handshake. Roots are the Mozilla set
+/// compiled into the binary, checked with the default webpki verifier.
+/// Invalid certificates and hostnames are not accepted.
+fn upstream_tls_config() -> Result<rustls::ClientConfig> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+    ];
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if roots.is_empty() {
+        anyhow::bail!("Mozilla webpki roots were not loaded");
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .context("select TLS versions")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // A preconfigured config does not inherit reqwest's ALPN list. Without
+    // these, the upstream connection stays on HTTP/1.1.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 pub fn build_client(timeout_secs: u64) -> Result<reqwest::Client> {
     // gzip/brotli/zstd features stay off. A compressed upstream body has to
     // remain compressed so the Content-Encoding check below can refuse it.
-    let mut builder =
-        reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .tls_backend_preconfigured(upstream_tls_config()?);
     if timeout_secs > 0 {
         builder = builder.timeout(std::time::Duration::from_secs(timeout_secs));
     }
@@ -730,6 +762,31 @@ mod tests {
         let learned = redaction_notice(false, 4, &hits);
         assert!(learned.contains("ordinary words"), "{learned}");
         assert!(!learned.contains(term), "{learned}");
+    }
+
+    #[test]
+    fn upstream_tls_offers_hybrid_key_exchange_first() {
+        let config = upstream_tls_config().unwrap();
+        let groups: Vec<_> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert!(groups.contains(&rustls::NamedGroup::X25519));
+        assert!(groups.contains(&rustls::NamedGroup::secp256r1));
+        assert!(groups.contains(&rustls::NamedGroup::secp384r1));
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        // Building the client downcasts this config onto reqwest's rustls.
+        // A version mismatch fails here. No socket is opened.
+        build_client(0).unwrap();
     }
 
     #[test]

@@ -25,8 +25,13 @@ keyring = "4.2"
 regex = "1"
 # No gzip, brotli, or zstd features: a compressed response must stay
 # compressed so the proxy can refuse it. Transparent decompression would
-# hide Content-Encoding and skip that check.
-reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "stream"] }
+# hide Content-Encoding and skip that check. `rustls` is the aws-lc-rs
+# backend (reqwest's default); do not enable the ring backend.
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls", "stream"] }
+# Same rustls the reqwest backend uses. Groups and roots are set on the
+# ClientConfig in proxy.rs. `tls12` keeps the TLS 1.2 fallback.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
+webpki-roots = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 symveil-detect = { path = "../symveil-detect" }
