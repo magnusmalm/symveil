@@ -1,6 +1,8 @@
 //! Vault file on disk: encryption, migration, and a proxy that refuses a bad key.
 
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -116,7 +118,8 @@ async fn proxy_masks_a_secret_and_restores_it_after_restart() {
         vec![
             "audit.jsonl".to_string(),
             "vault.json".to_string(),
-            "vault.key".to_string()
+            "vault.key".to_string(),
+            "watch.sock".to_string()
         ]
     );
     #[cfg(unix)]
@@ -125,6 +128,7 @@ async fn proxy_masks_a_secret_and_restores_it_after_restart() {
         assert_eq!(mode_bits(&vault_path), 0o600);
         assert_eq!(mode_bits(&vault_key_path(&vault_path)), 0o600);
         assert_eq!(mode_bits(&symveil_dir.join("audit.jsonl")), 0o600);
+        assert_eq!(mode_bits(&symveil_dir.join("watch.sock")), 0o600);
     }
     assert!(
         !root.join(".symveil").exists(),
@@ -502,10 +506,27 @@ fn files_containing(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
         };
         for entry in entries {
             let path = entry.unwrap().path();
-            if path.is_dir() {
+            let meta = std::fs::symlink_metadata(&path)
+                .unwrap_or_else(|err| panic!("stat {}: {err}", path.display()));
+            let kind = meta.file_type();
+            if kind.is_dir() {
                 stack.push(path);
                 continue;
             }
+            if is_socket(&kind) {
+                assert_eq!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("watch.sock"),
+                    "leak scan skipped a socket that is not watch.sock: {}",
+                    path.display()
+                );
+                continue;
+            }
+            assert!(
+                kind.is_file(),
+                "leak scan refuses to skip non-regular file {}: {kind:?}",
+                path.display()
+            );
             let bytes = std::fs::read(&path).unwrap();
             if bytes.len() >= needle.len()
                 && bytes.windows(needle.len()).any(|window| window == needle)
@@ -515,6 +536,16 @@ fn files_containing(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+#[cfg(unix)]
+fn is_socket(kind: &std::fs::FileType) -> bool {
+    kind.is_socket()
+}
+
+#[cfg(not(unix))]
+fn is_socket(_kind: &std::fs::FileType) -> bool {
+    false
 }
 
 fn names_in(dir: &Path) -> Vec<String> {

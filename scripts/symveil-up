@@ -4,10 +4,15 @@
 # the proxy log, vault.json, and audit.jsonl. Those last two are not written
 # into the project. This script does not print keyword terms or request bodies.
 #
-# Usage: SYMVEIL_STATE=DIR scripts/symveil-up [claude args...]
-#        scripts/symveil-up DIR [claude args...]
-# The proxy listens on 127.0.0.1:8787 unless SYMVEIL_PORT is set.
+# Usage: SYMVEIL_STATE=DIR scripts/symveil-up [--bypass-alarm] [--port N] [claude args...]
+#        scripts/symveil-up [--bypass-alarm] [--port N] DIR [claude args...]
+# The proxy listens on 127.0.0.1:8787 unless --port or SYMVEIL_PORT is set.
+# --port wins over SYMVEIL_PORT. A busy port, or a listener that is not this
+# proxy, exits non-zero and does not start the client.
 # SYMVEIL_BIN overrides the release binary (tests).
+# --bypass-alarm warns when claude, gemini, or agy connects to a TCP port
+# other than the proxy. It is a detector. This script does not sandbox the client
+# and does not set Claude Code's telemetry variables.
 #
 # Claude Code 2.1.333 server-side auto-mode review sends action verdicts in
 # the response stream. Those verdicts are altered or dropped when they pass
@@ -21,13 +26,110 @@ die() {
   exit 1
 }
 
+# stdin is a GET /health body. Prints "foreign" or "<pid>\n<state>".
+# Exit 2 when the body is not this proxy's JSON.
+health_identity() {
+  python3 -c '
+import json, sys
+raw = sys.stdin.read()
+try:
+    data = json.loads(raw)
+except Exception:
+    sys.exit(2)
+if data.get("status") != "ok":
+    sys.exit(2)
+pid = data.get("pid")
+state = data.get("state")
+if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not isinstance(state, str) or state == "":
+    sys.stdout.write("foreign\n")
+    sys.exit(0)
+sys.stdout.write("%d\n%s\n" % (pid, state))
+'
+}
+
+# 0 when pid and state match the proxy this script started.
+# 1 when some other listener answered. 2 when nothing answered.
+read_health() {
+  got_pid=
+  got_state=
+  body=$(curl --proto '=http,https' -fsS --max-time 1 "${origin}/health" 2>/dev/null || true)
+  if [ -z "$body" ]; then
+    return 2
+  fi
+  parsed=$(printf '%s' "$body" | health_identity) || return 2
+  case $parsed in
+    foreign)
+      return 1
+      ;;
+  esac
+  got_pid=$(printf '%s\n' "$parsed" | head -n 1)
+  got_state=$(printf '%s\n' "$parsed" | tail -n +2)
+  if [ "$got_pid" = "$proxy_pid" ] && [ "$got_state" = "$state" ]; then
+    return 0
+  fi
+  return 1
+}
+
+refuse_other_listener() {
+  if [ -n "${got_pid:-}" ]; then
+    die "port ${port} is answered by pid ${got_pid} (state ${got_state}), not the proxy just started (pid ${proxy_pid}, state ${state}). Not starting the client."
+  fi
+  die "port ${port} is answered by another process, not the proxy just started (pid ${proxy_pid}, state ${state}). Not starting the client."
+}
+
 script_dir=$(unset CDPATH; cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
 repo=$(cd -- "$script_dir/.." && pwd -P) || exit 1
 cwd=$(pwd -P) || exit 1
 
+bypass_alarm=0
+port=${SYMVEIL_PORT:-8787}
+while :; do
+  case ${1:-} in
+    --bypass-alarm)
+      bypass_alarm=1
+      shift
+      ;;
+    --port)
+      if [ $# -lt 2 ]; then
+        die "--port needs a number"
+      fi
+      port=$2
+      shift 2
+      ;;
+    --port=*)
+      port=${1#--port=}
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 if [ $# -gt 0 ] && [ -d "$1" ]; then
   state_arg=$1
   shift
+  while :; do
+    case ${1:-} in
+      --bypass-alarm)
+        bypass_alarm=1
+        shift
+        ;;
+      --port)
+        if [ $# -lt 2 ]; then
+          die "--port needs a number"
+        fi
+        port=$2
+        shift 2
+        ;;
+      --port=*)
+        port=${1#--port=}
+        shift
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
 else
   state_arg=${SYMVEIL_STATE:-}
 fi
@@ -56,7 +158,6 @@ case $state in
 esac
 export SYMVEIL_STATE="$state"
 
-port=${SYMVEIL_PORT:-8787}
 case $port in
   ''|*[!0-9]*)
     die "SYMVEIL_PORT is not a number"
@@ -223,43 +324,85 @@ trap 'exit 143' TERM
 if ! command -v setsid >/dev/null 2>&1; then
   die "setsid is required to stop the proxy"
 fi
-NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info \
-  setsid "$bin" proxy \
-    --repo "$cwd" \
-    --port "$port" \
-    --no-learned \
-    --keywords "$keywords" \
-    --anthropic-base https://api.anthropic.com \
-    --openai-base https://api.openai.com \
-    --gemini-base https://generativelanguage.googleapis.com \
-    --gemini-code-assist-base https://cloudcode-pa.googleapis.com \
-    >>"$log" 2>&1 &
+start_proxy() {
+  if [ "$bypass_alarm" -eq 1 ]; then
+    NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info \
+      setsid "$bin" proxy "$@" --bypass-alarm >>"$log" 2>&1 &
+  else
+    NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info \
+      setsid "$bin" proxy "$@" >>"$log" 2>&1 &
+  fi
+}
+start_proxy \
+  --repo "$cwd" \
+  --port "$port" \
+  --no-learned \
+  --keywords "$keywords" \
+  --anthropic-base https://api.anthropic.com \
+  --openai-base https://api.openai.com \
+  --gemini-base https://generativelanguage.googleapis.com \
+  --gemini-code-assist-base https://cloudcode-pa.googleapis.com
 proxy_pid=$!
 printf '%s\n' "$proxy_pid" > "$state/proxy.pid"
 chmod 600 "$state/proxy.pid" || true
 
 origin="http://127.0.0.1:${port}"
 ready=0
+got_pid=
+got_state=
 i=0
 while [ "$i" -lt 50 ]; do
   if ! kill -0 "$proxy_pid" 2>/dev/null; then
     break
   fi
-  if curl --proto '=http,https' -fsS --max-time 1 "${origin}/health" 2>/dev/null \
-    | grep -q '"status":"ok"'; then
+  if read_health; then
+    health_status=0
+  else
+    health_status=$?
+  fi
+  if [ "$health_status" -eq 0 ]; then
     ready=1
     break
+  fi
+  if [ "$health_status" -eq 1 ]; then
+    refuse_other_listener
   fi
   i=$((i + 1))
   sleep 0.1
 done
 if [ "$ready" -ne 1 ]; then
-  die "proxy did not become ready"
+  if read_health; then
+    die "proxy pid ${proxy_pid} exited before it held port ${port}. Not starting the client."
+  else
+    health_status=$?
+  fi
+  if [ "$health_status" -eq 1 ]; then
+    refuse_other_listener
+  fi
+  detail=
+  if [ -f "$log" ]; then
+    detail=$(grep -E 'Address already in use|bind ' "$log" | tail -n 1 || true)
+  fi
+  if [ -n "$detail" ]; then
+    die "proxy on port ${port} failed: ${detail}. Not starting the client."
+  fi
+  die "proxy did not become ready on port ${port}. Not starting the client."
+fi
+if ! read_health; then
+  refuse_other_listener
 fi
 
 proxy_started=1
+printf '%s\n' "symveil-up: proxy pid ${proxy_pid} state ${state} port ${port}"
+printf '%s\n' "symveil-up: watch socket ${state}/watch.sock"
 printf '%s\n' "symveil-up: gemini GOOGLE_GEMINI_BASE_URL=${origin} (Gemini CLI API-key mode and agy; no /v1beta suffix)"
 printf '%s\n' "symveil-up: gemini CODE_ASSIST_ENDPOINT=${origin} (Gemini CLI login; no /v1internal suffix)"
+printf '%s\n' "symveil-up: client traffic hint: Claude Code still opens its own connections unless you opt out. Set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC to any non-empty value (0 still disables it; unset it to allow the traffic), or set DISABLE_TELEMETRY and DISABLE_ERROR_REPORTING the same way. SymVeil does not set these. https://code.claude.com/docs/en/env-vars"
+if [ "$bypass_alarm" -eq 1 ]; then
+  printf '%s\n' "symveil-up: bypass alarm is on. It is a detector, not enforcement. SymVeil does not sandbox the client."
+else
+  printf '%s\n' "symveil-up: bypass alarm is off. Pass --bypass-alarm to warn when claude, gemini, or agy connects to a TCP port other than ${port}. It is a detector, not enforcement. SymVeil does not sandbox the client."
+fi
 export SYMVEIL_HOST=127.0.0.1
 export SYMVEIL_PORT="$port"
 unset SYMVEIL_PROXY || true

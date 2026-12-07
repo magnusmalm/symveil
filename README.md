@@ -134,7 +134,7 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 | `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, and the same methods under `/v1/models/{model}:` | `https://generativelanguage.googleapis.com` |
 | `POST /v1internal:generateContent`, `:streamGenerateContent`, `:countTokens`, `loadCodeAssist`, `onboardUser` | `https://cloudcode-pa.googleapis.com` |
 
-Override the upstream origin with `--openai-base`, `--anthropic-base`, `--gemini-base`, or `--gemini-code-assist-base`. None of those values includes `/v1`, `/v1beta`, or `/v1internal`. `GET /health` returns `{"status":"ok"}`.
+Override the upstream origin with `--openai-base`, `--anthropic-base`, `--gemini-base`, or `--gemini-code-assist-base`. None of those values includes `/v1`, `/v1beta`, or `/v1internal`. `GET /health` returns `{"status":"ok","pid":<pid>,"state":"<resolved SYMVEIL_STATE>"}`. `scripts/symveil-up` starts the client only when that pid and state are the proxy it just started. A busy port, or any other listener, makes it exit non-zero and it does not start the client.
 
 Gemini CLI and agy append the path themselves. Point either client at the proxy origin, with no version suffix:
 
@@ -146,6 +146,23 @@ export CODE_ASSIST_ENDPOINT=http://127.0.0.1:8787
 ```
 
 `x-goog-api-key`, `Authorization`, and a `key` query parameter are forwarded as opaque bytes and are not logged. `thoughtSignature` is copied byte-identical and is not redacted. A field the Gemini walk does not recognise refuses the request before it is forwarded. `streamGenerateContent` is restored as SSE (`alt=sse`) and as a JSON array, including a placeholder split across chunks. `scripts/symveil-up` prints these two variable names and the proxy origin while the proxy is up. The proxy does not sandbox the model. It masks configured terms in the request that leaves this machine.
+
+## Watch
+
+`symveil watch` prints each upstream request after redaction: provider, host, path, model, byte count, redaction count, and the forwarded body with `@@sv:…@@` placeholders highlighted. A running tally counts proxied and refused requests. Refusals withhold the body.
+
+The proxy binds `$SYMVEIL_STATE/watch.sock` with mode `0600`. The socket carries only the post-redaction bytes, and only while `symveil watch` is connected. With no watcher the proxy does not copy the body. A slow watcher fills a short queue; further frames are dropped and the request is still forwarded. The socket is local. It does not open a network port.
+
+```bash
+export SYMVEIL_STATE=/tmp/symveil-watch
+symveil watch
+```
+
+`symveil watch` prints the state directory it resolved, then the pid and state directory of the proxy attached to that socket. If `SYMVEIL_STATE` is set and the socket belongs to a different directory, it exits and does not print request frames.
+
+`--bypass-alarm` on `symveil proxy`, or `scripts/symveil-up --bypass-alarm`, reads `/proc` for `claude`, `gemini`, and `agy` and their child processes. A TCP connection to a port other than the proxy is printed on stderr and in `symveil watch`, with the remote host and port. That is a detector. It does not close the connection. SymVeil does not sandbox the client.
+
+Claude Code still opens its own connections for telemetry, error reports, and auto-updates unless you opt out. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` set to any non-empty value disables that nonessential traffic (setting it to `0` still disables it; unset it to allow the traffic again). `DISABLE_TELEMETRY` and `DISABLE_ERROR_REPORTING` are the narrower switches, and any non-empty value opts out. SymVeil does not set them. `scripts/symveil-up` prints the hint. The variable list is at <https://code.claude.com/docs/en/env-vars>. What the traffic contains is at <https://code.claude.com/docs/en/data-usage>.
 
 ## Upstream TLS
 
@@ -468,7 +485,7 @@ cargo build --release --locked
 SYMVEIL_STATE="$HOME/.symveil-rcsos" scripts/symveil-up
 ```
 
-`scripts/symveil-up` uses `SYMVEIL_STATE`, or one directory argument, and exports that path to the proxy. It requires `target/release/symveil`. It runs `symveil check --no-learned --keywords "$SYMVEIL_STATE/keywords.txt"` and exits if that file is missing, empty, or learned rules are not off. It starts the proxy in the background on `127.0.0.1:8787` (`SYMVEIL_PORT` selects another port) with `--anthropic-base https://api.anthropic.com` and `--openai-base https://api.openai.com`. The proxy writes `$SYMVEIL_STATE/vault.json` and `$SYMVEIL_STATE/audit.jsonl`, and the script appends the proxy log to `$SYMVEIL_STATE/proxy.log`. That log is the count lines (method, path, status, redactions), not request bodies. A proxied line looks like `INFO proxied method=POST path=/v1/messages redactions=64 binaries=0 streaming=true status=200 request_encoding="identity"`. After `GET /health` returns ok, it runs `scripts/symveil-claude --disallowed-tools "WebFetch,WebSearch"` in the current directory. When Claude exits, the proxy stops and one line prints the request count, the status counts, and the total redactions for this run only. The script refuses to run when the current directory is this repository, when the current directory is the state directory, or when the state directory is inside the current directory.
+`scripts/symveil-up` uses `SYMVEIL_STATE`, or one directory argument, and exports that path to the proxy. It requires `target/release/symveil`. It runs `symveil check --no-learned --keywords "$SYMVEIL_STATE/keywords.txt"` and exits if that file is missing, empty, or learned rules are not off. It starts the proxy in the background on `127.0.0.1:8787`. `--port N` or `SYMVEIL_PORT` selects another port (`--port` wins). The proxy writes `$SYMVEIL_STATE/vault.json` and `$SYMVEIL_STATE/audit.jsonl`, and the script appends the proxy log to `$SYMVEIL_STATE/proxy.log`. A missing `vault.json` does not turn keywords off: the proxy creates an empty vault, loads the keyword file, and the log names the keyword count. It does not print the terms. That log is the count lines (method, path, status, redactions), not request bodies. A proxied line looks like `INFO proxied method=POST path=/v1/messages redactions=64 binaries=0 streaming=true status=200 request_encoding="identity"`. Before the client starts, `GET /health` must report the pid of the process just started and the same resolved state directory. The script then prints that pid, the port, and `$SYMVEIL_STATE/watch.sock`. If the port is already in use, or the listener is some other process, the script exits non-zero and does not start the client. It then runs `scripts/symveil-claude --disallowed-tools "WebFetch,WebSearch"` in the current directory. When Claude exits, the proxy stops and one line prints the request count, the status counts, and the total redactions for this run only. The script refuses to run when the current directory is this repository, when the current directory is the state directory, or when the state directory is inside the current directory.
 
 Claude Code 2.1.333 server-side auto-mode review sends action verdicts in the response stream. Those verdicts are altered or dropped through the proxy, and auto mode then breaks. `scripts/symveil-up` sets `CLAUDE_CODE_AUTO_MODE_SERVER=0` when that variable is unset. Set it yourself if you want a different value; an explicit value, including empty, is left alone.
 

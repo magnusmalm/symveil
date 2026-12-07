@@ -14,9 +14,10 @@ use tokio::net::TcpListener;
 
 use crate::audit::AuditLog;
 use crate::config::Action;
-use crate::provider::{self, UpstreamBases};
+use crate::provider::{self, Provider, UpstreamBases};
 use crate::redact::{self, Engine};
 use crate::stream::SseRestorer;
+use crate::watch::{self, Snap, WatchHub};
 
 /// Cap for the on-wire request body and for a decoded request body.
 /// A compressed body can be small on the wire and still be refused when the
@@ -50,6 +51,12 @@ pub struct AppState {
     /// Learned rules were not loaded. The high-redaction warning then uses
     /// the relative threshold and counts keyword, vault, and detector hits.
     pub learned_off: bool,
+    /// Local post-redaction view. Absent unless the proxy bound a watch socket.
+    pub watch: Option<Arc<WatchHub>>,
+    /// Process id reported by `GET /health`. Zero until the binary sets it.
+    pub pid: u32,
+    /// Canonical `SYMVEIL_STATE` reported by `GET /health`. Empty when unset.
+    pub state_dir: String,
 }
 
 impl AppState {
@@ -69,7 +76,38 @@ impl AppState {
             gemini_code_assist_base: "https://cloudcode-pa.googleapis.com".to_string(),
             audit: Arc::new(Mutex::new(audit)),
             learned_off: false,
+            watch: None,
+            pid: 0,
+            state_dir: String::new(),
         })
+    }
+
+    fn watch_proxied(
+        &self,
+        provider: Provider,
+        host: &str,
+        path: &str,
+        redactions: usize,
+        body: &[u8],
+    ) {
+        let Some(watch) = &self.watch else {
+            return;
+        };
+        watch.proxied(&Snap {
+            provider: provider.id(),
+            host,
+            path,
+            model: &watch::model_from(path, body),
+            redactions,
+            body,
+        });
+    }
+
+    fn watch_refused(&self, provider: &str, host: &str, path: &str, bytes: usize) {
+        let Some(watch) = &self.watch else {
+            return;
+        };
+        watch.refused(provider, host, path, bytes);
     }
 }
 
@@ -180,8 +218,19 @@ fn build_client_trusting_only(
     client_from_tls_config(timeout_secs, client_config_from_roots(roots)?)
 }
 
-async fn health() -> Response {
-    json_response(StatusCode::OK, r#"{"status":"ok"}"#)
+async fn health(State(state): State<AppState>) -> Response {
+    health_json(&state)
+}
+
+fn health_json(state: &AppState) -> Response {
+    let state_dir = serde_json::to_string(&state.state_dir).unwrap_or_else(|_| "\"\"".to_string());
+    json_response(
+        StatusCode::OK,
+        &format!(
+            r#"{{"status":"ok","pid":{},"state":{state_dir}}}"#,
+            state.pid
+        ),
+    )
 }
 
 async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Response {
@@ -196,8 +245,9 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
 
     let (provider, route) = match provider::resolve(&path) {
         Some(provider) => (provider, provider.route()),
-        None if path == "/health" => return health().await,
+        None if path == "/health" => return health_json(&state),
         None => {
+            state.watch_refused("none", "", &path, 0);
             return error_response(StatusCode::NOT_FOUND, "symveil proxies /v1/* only");
         }
     };
@@ -212,6 +262,7 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
             },
         )
         .to_string();
+    let host = watch::origin_host(&base);
 
     let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
         Ok(body) => body,
@@ -222,6 +273,7 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
             } else {
                 StatusCode::BAD_REQUEST
             };
+            state.watch_refused(provider.id(), &host, &path, 0);
             return error_response(status, &format!("read request body: {message}"));
         }
     };
@@ -229,7 +281,10 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     // returns before the upstream client is used.
     let prepared = match crate::encoding::prepare_request(&headers, &body[..], MAX_BODY) {
         Ok(prepared) => prepared,
-        Err(reject) => return refuse_request(&state, &path, &reject),
+        Err(reject) => {
+            state.watch_refused(provider.id(), &host, &path, body.len());
+            return refuse_request(&state, &path, &reject);
+        }
     };
     let request_encoding = prepared.coding;
     let decoded = prepared.body;
@@ -241,6 +296,7 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
             Ok(pair) => pair,
             Err(err) => {
                 let message = err.to_string();
+                state.watch_refused(provider.id(), &host, &path, decoded.len());
                 if let Some(rest) = message.strip_prefix("refused: ") {
                     tracing::warn!(path = %path, "{rest}");
                     return block_response(route, rest);
@@ -276,6 +332,7 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     if redact::contains_block(&hits) {
         let message = redact::block_message(&hits);
         tracing::warn!(path = %path, message = %message, "blocked request");
+        state.watch_refused(provider.id(), &host, &path, decoded.len());
         return block_response(route, &message);
     }
 
@@ -307,9 +364,11 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     let upstream_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(method) => method,
         Err(_) => {
+            state.watch_refused(provider.id(), &host, &path, redacted.len());
             return error_response(StatusCode::BAD_REQUEST, "unsupported method");
         }
     };
+    state.watch_proxied(provider, &host, &path, redaction_count, &redacted);
     let upstream_headers = forward_headers(&headers);
 
     let upstream = match state

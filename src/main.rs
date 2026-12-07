@@ -18,6 +18,7 @@ use symveil::config::{path_is_inside, resolve_state_path, Action, Config, Learne
 use symveil::proxy::{self, AppState};
 use symveil::redact::{self as policy, Hit};
 use symveil::vault::Vault;
+use symveil::watch::WatchHub;
 
 /// Flush every log write. A background proxy's stdout is a file, and a later
 /// `SIGTERM` would otherwise drop lines still sitting in the buffer.
@@ -66,6 +67,12 @@ enum Command {
     Redact(TextArgs),
     /// Restore placeholders on stdin back to the original text.
     Restore(TextArgs),
+    /// Show each upstream request after redaction.
+    ///
+    /// Reads the Unix socket the proxy binds under `SYMVEIL_STATE`. The text
+    /// is the body that was forwarded. A refusal shows the tally and withholds
+    /// the body. Nothing is sent off this machine.
+    Watch(WatchArgs),
     /// Scan a local tree and record names, secrets, and symbols to redact.
     ///
     /// Offline and read-only. No model and no network connection. The result
@@ -128,6 +135,17 @@ struct ProxyArgs {
     /// Do not load a learned file.
     #[arg(long)]
     no_learned: bool,
+    /// Warn when claude, gemini, or agy connects to a TCP port other than
+    /// this proxy. Detector only. SymVeil does not sandbox the client.
+    #[arg(long)]
+    bypass_alarm: bool,
+}
+
+#[derive(clap::Args)]
+struct WatchArgs {
+    /// Socket path. Default: `$SYMVEIL_STATE/watch.sock`.
+    #[arg(long)]
+    socket: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -293,6 +311,7 @@ async fn run_network(cmd: Command) -> Result<()> {
         #[cfg(feature = "identifiers")]
         Command::Index(args) => cmd_index(args),
         Command::Proxy(args) => cmd_proxy(args).await,
+        Command::Watch(args) => cmd_watch(args).await,
         Command::Redact(args) => cmd_text(args, true),
         Command::Restore(args) => cmd_text(args, false),
         Command::Check(_) => anyhow::bail!("check is not a networked command"),
@@ -374,7 +393,18 @@ fn open_vault(root: &Path, cfg: &Config) -> Result<Vault> {
     }
     #[cfg(not(feature = "identifiers"))]
     {
-        eprintln!("no vault at {}; masking secrets only", vault_path.display());
+        let keywords = cfg.redact.keyword_terms.len();
+        if keywords == 0 {
+            eprintln!(
+                "no vault at {}; masking builtin secrets",
+                vault_path.display()
+            );
+        } else {
+            eprintln!(
+                "no vault at {}; masking builtin secrets and {keywords} keyword term(s)",
+                vault_path.display()
+            );
+        }
         Ok(Vault::create(vault_path))
     }
 }
@@ -537,6 +567,10 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     state.gemini_base = cfg.proxy.gemini_base.clone();
     state.gemini_code_assist_base = cfg.proxy.gemini_code_assist_base.clone();
     state.learned_off = cfg.redact.learned.is_off();
+    state.pid = std::process::id();
+    state.state_dir = symveil::config::resolved_state_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
 
     let addr: SocketAddr = format!("{}:{}", cfg.proxy.listen, cfg.proxy.port)
         .parse()
@@ -557,16 +591,22 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
         "  gemini cli  CODE_ASSIST_ENDPOINT=http://{bound} (Gemini CLI login; no /v1internal suffix)"
     );
     #[cfg(feature = "identifiers")]
-    if cfg.redact.pii.enabled() {
-        eprintln!("  masking     secrets, identifiers, and personal data");
+    let masking = if cfg.redact.pii.enabled() {
+        "secrets, identifiers, and personal data"
     } else {
-        eprintln!("  masking     secrets and identifiers");
-    }
+        "secrets and identifiers"
+    };
     #[cfg(not(feature = "identifiers"))]
-    if cfg.redact.pii.enabled() {
-        eprintln!("  masking     secrets and personal data");
+    let masking = if cfg.redact.pii.enabled() {
+        "secrets and personal data"
     } else {
-        eprintln!("  masking     secrets");
+        "secrets"
+    };
+    let keywords = cfg.redact.keyword_terms.len();
+    if keywords == 0 {
+        eprintln!("  masking     {masking}");
+    } else {
+        eprintln!("  masking     {masking}; {keywords} keyword term(s)");
     }
     eprintln!("  mode        {}", cfg.redact.mode);
     eprintln!("  binaries    {}", cfg.binary.mode);
@@ -575,6 +615,27 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
         vault_path.display()
     );
     eprintln!("  vault key   {key_line}");
+    let watch_path = watch_socket(&audit_path);
+    match WatchHub::bind_identified(&watch_path, state.pid, &state.state_dir).await {
+        Ok(hub) => {
+            eprintln!("  watch       {}", watch_path.display());
+            eprintln!(
+                "  symveil watch   post-redaction bytes on that socket. Quiet until it connects."
+            );
+            state.watch = Some(hub);
+        }
+        Err(err) => {
+            eprintln!("  watch       off ({err:#})");
+        }
+    }
+    if args.bypass_alarm {
+        let port = bound.port();
+        let hub = state.watch.clone();
+        tokio::spawn(symveil::bypass::run(port, hub));
+        eprintln!(
+            "  bypass      detector for claude, gemini, and agy. It does not block connections. SymVeil does not sandbox the client."
+        );
+    }
     eprintln!("  audit       {}", audit_path.display());
     let config_path = check::resolved_config_path(&root, args.config.as_deref());
     eprint!(
@@ -583,6 +644,33 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     );
     let _ = io::stderr().flush();
     proxy::serve(listener, state).await
+}
+
+async fn cmd_watch(args: WatchArgs) -> Result<()> {
+    let expected = symveil::config::resolved_state_dir();
+    if let Some(state) = &expected {
+        eprintln!("symveil watch: state dir {}", state.display());
+    }
+    let path = match args.socket {
+        Some(path) => path,
+        None => {
+            let state = expected
+                .as_ref()
+                .context("set SYMVEIL_STATE or pass --socket")?;
+            state.join("watch.sock")
+        }
+    };
+    symveil::watch::follow(&path, expected.as_deref()).await
+}
+
+fn watch_socket(audit_path: &Path) -> PathBuf {
+    if let Some(state) = symveil::config::state_dir_from_env() {
+        return state.join("watch.sock");
+    }
+    audit_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("watch.sock")
 }
 
 fn cmd_check(args: CheckArgs) -> Result<i32> {

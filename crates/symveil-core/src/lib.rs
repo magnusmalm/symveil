@@ -24,6 +24,7 @@ pub mod audit;
 /// Not part of the proxy.
 #[doc(hidden)]
 pub mod bench_corpus;
+pub mod bypass;
 pub mod category;
 pub mod config;
 pub mod gemini;
@@ -39,6 +40,7 @@ pub mod scan;
 pub mod secrets;
 pub mod stream;
 pub mod vault;
+pub mod watch;
 
 pub use category::Category;
 pub use config::Config;

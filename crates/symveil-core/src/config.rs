@@ -974,6 +974,12 @@ pub fn state_dir_from_env() -> Option<PathBuf> {
     }
 }
 
+/// Canonical `SYMVEIL_STATE` when that directory exists.
+pub fn resolved_state_dir() -> Option<PathBuf> {
+    let path = state_dir_from_env()?;
+    Some(path.canonicalize().unwrap_or(path))
+}
+
 /// Name used under `SYMVEIL_STATE`.
 ///
 /// The built-in defaults are `.symveil/vault.json` and `.symveil/audit.jsonl`.
