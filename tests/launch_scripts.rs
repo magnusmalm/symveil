@@ -1,9 +1,11 @@
 //! The launch scripts must fail closed and must not print tokens.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1920,7 +1922,7 @@ fn up_summarizes_request_statuses_and_redactions() {
     write_exe(
         &fake,
         r#"#!/usr/bin/env python3
-import sys
+import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 if len(sys.argv) > 1 and sys.argv[1] == "check":
@@ -1946,7 +1948,14 @@ sys.stdout.flush()
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        body = b'{"status":"ok"}'
+        body = json.dumps(
+            {
+                "status": "ok",
+                "pid": os.getpid(),
+                "state": os.environ["SYMVEIL_STATE"],
+            },
+            separators=(",", ":"),
+        ).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -2027,4 +2036,434 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
     let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&capture);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+struct KillOnDrop(Option<std::process::Child>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn path_with(dir: &Path) -> String {
+    format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+fn drain_pipe<R: Read + Send + 'static>(pipe: R) -> Arc<Mutex<String>> {
+    let buf = Arc::new(Mutex::new(String::new()));
+    let copy = Arc::clone(&buf);
+    thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(pipe);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            copy.lock().unwrap().push_str(&line);
+            line.clear();
+        }
+    });
+    buf
+}
+
+fn wait_health_body(port: u16, log: &Arc<Mutex<String>>) -> String {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let url = format!("http://127.0.0.1:{port}/health");
+    while Instant::now() < deadline {
+        if let Ok(output) = Command::new("curl")
+            .args(["-fsS", "--max-time", "1", &url])
+            .output()
+        {
+            if output.status.success() {
+                return String::from_utf8_lossy(&output.stdout).into_owned();
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("health did not answer on {port}\n{}", log.lock().unwrap());
+}
+
+fn read_http_body(conn: &mut TcpStream) -> Vec<u8> {
+    let mut header = Vec::new();
+    let mut byte = [0u8; 1];
+    while conn.read(&mut byte).unwrap_or(0) == 1 {
+        header.push(byte[0]);
+        if header.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if header.len() > 1024 * 1024 {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&header);
+    let mut len = 0usize;
+    for line in text.split("\r\n") {
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("content-length:") {
+            len = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        conn.read_exact(&mut body).unwrap();
+    }
+    body
+}
+
+fn spawn_body_recorder() -> (u16, Arc<Mutex<Vec<u8>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let slot = Arc::clone(&recorded);
+    thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let body = read_http_body(&mut conn);
+        *slot.lock().unwrap() = body;
+        let resp = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+        let _ = conn.write_all(resp);
+    });
+    (port, recorded)
+}
+
+#[test]
+fn up_refuses_a_taken_port_and_does_not_start_the_client() {
+    let project = temp_dir("up-taken-project");
+    let state = temp_dir("up-taken-state");
+    let capture = temp_dir("up-taken-capture");
+    std::fs::write(state.join("keywords.txt"), format!("{TERM}\n")).unwrap();
+    install_fakes(&capture);
+    let health = spawn_health(r#"{"status":"ok"}"#);
+    let port = health.port.to_string();
+    let captured = run_up(
+        &project,
+        &[],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil")),
+            ("SYMVEIL_PORT", &port),
+            ("SYMVEIL_TEST_FILE_KEY", "1"),
+            ("CAPTURE", capture.to_str().unwrap()),
+            ("PATH", &path_with(&capture)),
+        ],
+    );
+    assert_ne!(captured.status, 0, "stderr:\n{}", captured.stderr);
+    assert!(
+        captured.stderr.contains(&port),
+        "stderr did not name the port:\n{}",
+        captured.stderr
+    );
+    assert!(
+        captured.stderr.contains("Not starting the client"),
+        "{}",
+        captured.stderr
+    );
+    assert!(
+        !capture.join("args").exists(),
+        "client ran while port {port} was taken"
+    );
+    assert_term_hidden(&captured.stdout);
+    assert_term_hidden(&captured.stderr);
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&capture);
+}
+
+#[test]
+fn up_refuses_when_the_listener_has_another_state() {
+    let project = temp_dir("up-mismatch-project");
+    let state_a = temp_dir("up-mismatch-a").canonicalize().unwrap();
+    let state_b = temp_dir("up-mismatch-b").canonicalize().unwrap();
+    let capture = temp_dir("up-mismatch-capture");
+    std::fs::write(state_a.join("keywords.txt"), format!("{TERM}\n")).unwrap();
+    std::fs::write(state_b.join("keywords.txt"), format!("{TERM}\n")).unwrap();
+    install_fakes(&capture);
+    let port = free_port();
+    let port_s = port.to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_symveil"))
+        .current_dir(&project)
+        .env("SYMVEIL_STATE", &state_a)
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .args([
+            "proxy",
+            "--repo",
+            project.to_str().unwrap(),
+            "--port",
+            &port_s,
+            "--no-learned",
+            "--keywords",
+            state_a.join("keywords.txt").to_str().unwrap(),
+            "--anthropic-base",
+            "http://127.0.0.1:9",
+            "--openai-base",
+            "http://127.0.0.1:9",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = drain_pipe(child.stderr.take().unwrap());
+    let _guard = KillOnDrop(Some(child));
+    let body = wait_health_body(port, &log);
+    assert!(
+        body.contains(&format!("\"state\":\"{}\"", state_a.display())),
+        "{body}"
+    );
+    let captured = run_up(
+        &project,
+        &[],
+        &[
+            ("SYMVEIL_STATE", state_b.to_str().unwrap()),
+            ("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil")),
+            ("SYMVEIL_PORT", &port_s),
+            ("SYMVEIL_TEST_FILE_KEY", "1"),
+            ("CAPTURE", capture.to_str().unwrap()),
+            ("PATH", &path_with(&capture)),
+        ],
+    );
+    assert_ne!(captured.status, 0, "stderr:\n{}", captured.stderr);
+    assert!(
+        captured.stderr.contains(&port_s),
+        "stderr did not name the port:\n{}",
+        captured.stderr
+    );
+    assert!(
+        captured.stderr.contains(state_a.to_str().unwrap()),
+        "stderr did not name the other state:\n{}",
+        captured.stderr
+    );
+    assert!(
+        captured.stderr.contains("Not starting the client"),
+        "{}",
+        captured.stderr
+    );
+    assert!(
+        !capture.join("args").exists(),
+        "client ran against a proxy from another state"
+    );
+    assert_term_hidden(&captured.stdout);
+    assert_term_hidden(&captured.stderr);
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state_a);
+    let _ = std::fs::remove_dir_all(&state_b);
+    let _ = std::fs::remove_dir_all(&capture);
+}
+
+#[test]
+fn up_creates_the_watch_socket_and_a_watcher_receives_a_frame() {
+    let project = temp_dir("up-watch-project");
+    let state = temp_dir("up-watch-state").canonicalize().unwrap();
+    let capture = temp_dir("up-watch-capture");
+    let home = temp_dir("up-watch-home");
+    let release = capture.join("release");
+    std::fs::write(state.join("keywords.txt"), format!("# comment\n{TERM}\n")).unwrap();
+    install_fakes(&capture);
+    write_exe(
+        &capture.join("claude"),
+        "#!/bin/sh\nset -eu\nout=${CAPTURE:?}\nmkdir -p \"$out\"\nprintf '%s\\n' \"$@\" > \"${out}/args\"\n: > \"${out}/ran\"\nrel=${RELEASE:?}\ni=0\nwhile [ \"$i\" -lt 400 ]; do\n  if [ -f \"$rel\" ]; then exit 0; fi\n  i=$((i + 1))\n  sleep 0.05\ndone\nexit 1\n",
+    );
+    let port = free_port().to_string();
+    let project_run = project.clone();
+    let state_run = state.clone();
+    let capture_run = capture.clone();
+    let home_run = home.clone();
+    let release_run = release.clone();
+    let port_run = port.clone();
+    let handle = thread::spawn(move || {
+        run_up(
+            &project_run,
+            &["--print", "hello"],
+            &[
+                ("SYMVEIL_STATE", state_run.to_str().unwrap()),
+                ("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil")),
+                ("SYMVEIL_PORT", &port_run),
+                ("SYMVEIL_TEST_FILE_KEY", "1"),
+                ("HOME", home_run.to_str().unwrap()),
+                ("CAPTURE", capture_run.to_str().unwrap()),
+                ("RELEASE", release_run.to_str().unwrap()),
+                ("PATH", &path_with(&capture_run)),
+            ],
+        )
+    });
+    let sock = state.join("watch.sock");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !sock.exists() {
+        if handle.is_finished() {
+            let captured = handle.join().unwrap();
+            panic!(
+                "symveil-up exited before the watch socket existed: {}\nstdout:\n{}\nstderr:\n{}",
+                captured.status, captured.stdout, captured.stderr
+            );
+        }
+        if Instant::now() > deadline {
+            panic!("watch socket was not created");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "socket mode {mode:04o}");
+    let pid_file = std::fs::read_to_string(state.join("proxy.pid")).unwrap();
+    let pid = pid_file.trim();
+    let mut watch = Command::new(env!("CARGO_BIN_EXE_symveil"))
+        .env("SYMVEIL_STATE", &state)
+        .args(["watch"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let watch_out = drain_pipe(watch.stdout.take().unwrap());
+    let watch_err = drain_pipe(watch.stderr.take().unwrap());
+    let _watch = KillOnDrop(Some(watch));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let attached = loop {
+        let text = watch_err.lock().unwrap().clone();
+        if text.contains("attached to pid") {
+            break text;
+        }
+        if Instant::now() > deadline {
+            panic!("watch did not attach:\n{text}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        attached.contains(&format!("symveil watch: state dir {}", state.display())),
+        "{attached}"
+    );
+    assert!(
+        attached.contains(&format!(
+            "symveil watch: attached to pid {pid} state {}",
+            state.display()
+        )),
+        "{attached}"
+    );
+    assert!(!attached.contains(TERM), "{attached}");
+    assert!(
+        !watch_out.lock().unwrap().contains(TERM),
+        "{}",
+        watch_out.lock().unwrap()
+    );
+    std::fs::write(&release, "go").unwrap();
+    let captured = handle.join().unwrap();
+    assert_eq!(
+        captured.status, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        captured.stdout, captured.stderr
+    );
+    assert!(
+        captured
+            .stdout
+            .contains(&format!("symveil-up: watch socket {}", sock.display())),
+        "{}",
+        captured.stdout
+    );
+    assert!(
+        captured.stdout.contains("symveil-up: proxy pid "),
+        "{}",
+        captured.stdout
+    );
+    assert!(capture.join("ran").exists(), "client did not run");
+    assert_term_hidden(&captured.stdout);
+    assert_term_hidden(&captured.stderr);
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&capture);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn keywords_are_masked_upstream_when_no_vault_exists() {
+    let project = temp_dir("kw-novault-project");
+    let state = temp_dir("kw-novault-state").canonicalize().unwrap();
+    std::fs::write(state.join("keywords.txt"), format!("{TERM}\n")).unwrap();
+    assert!(
+        !state.join("vault.json").exists(),
+        "the test started with a vault"
+    );
+    let (mock_port, recorded) = spawn_body_recorder();
+    let mock = format!("http://127.0.0.1:{mock_port}");
+    let port = free_port();
+    let port_s = port.to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_symveil"))
+        .current_dir(&project)
+        .env("SYMVEIL_STATE", &state)
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .args([
+            "proxy",
+            "--repo",
+            project.to_str().unwrap(),
+            "--port",
+            &port_s,
+            "--no-learned",
+            "--keywords",
+            state.join("keywords.txt").to_str().unwrap(),
+            "--anthropic-base",
+            &mock,
+            "--openai-base",
+            &mock,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = drain_pipe(child.stderr.take().unwrap());
+    let _guard = KillOnDrop(Some(child));
+    let health = wait_health_body(port, &log);
+    assert!(health.contains("\"status\":\"ok\""), "{health}");
+    let startup = log.lock().unwrap().clone();
+    assert!(
+        startup.contains("keyword term"),
+        "startup did not mention keywords:\n{startup}"
+    );
+    assert!(
+        !startup.contains("masking secrets only"),
+        "startup still says keywords are off:\n{startup}"
+    );
+    assert!(!startup.contains(TERM), "{startup}");
+    let payload = format!(
+        r#"{{"model":"claude-test","max_tokens":8,"messages":[{{"role":"user","content":"see {TERM}"}}]}}"#
+    );
+    let posted = Command::new("curl")
+        .args([
+            "-fsS",
+            "--max-time",
+            "5",
+            "-H",
+            "content-type: application/json",
+            "-d",
+            &payload,
+            &format!("http://127.0.0.1:{port}/v1/messages"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        posted.status.success(),
+        "proxy post failed: {}",
+        String::from_utf8_lossy(&posted.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let upstream = loop {
+        let guard = recorded.lock().unwrap();
+        if !guard.is_empty() {
+            break guard.clone();
+        }
+        drop(guard);
+        if Instant::now() > deadline {
+            panic!("upstream received no body");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let text = String::from_utf8_lossy(&upstream);
+    assert!(!text.contains(TERM), "marker reached upstream:\n{text}");
+    assert!(text.contains("@@sv:"), "marker was not masked:\n{text}");
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
 }

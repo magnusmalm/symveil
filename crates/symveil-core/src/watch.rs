@@ -1,9 +1,11 @@
 //! Local view of the request after redaction.
 //!
 //! The proxy binds a Unix socket and copies a frame onto it only while a
-//! watcher is connected. The frame is the body that was handed to the upstream
-//! client. A refusal carries the counts and the path, not the body. Nothing
-//! in this module opens a network socket or writes the frame to disk.
+//! watcher is connected. The first frame on connect names the proxy pid and
+//! its resolved state directory. Later frames are the body that was handed to
+//! the upstream client. A refusal carries the counts and the path, not the
+//! body. Nothing in this module opens a network socket or writes the frame
+//! to disk.
 //!
 //! The publish path is a non-blocking `try_reserve`. When no watcher is
 //! connected the body is not copied. When the queue is full the frame is
@@ -29,6 +31,7 @@ const FRAME_CAP: usize = BODY_CAP + 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    Hello,
     Proxied,
     Refused,
     Bypass,
@@ -52,6 +55,8 @@ pub struct Event {
     pub client: String,
     pub pid: u32,
     pub remote: String,
+    /// Canonical state directory. Set on [`Kind::Hello`].
+    pub state_dir: String,
 }
 
 /// What the proxy is about to forward. `body` is the post-redaction bytes.
@@ -88,6 +93,11 @@ impl WatchHub {
     /// A leftover socket inode is removed. A non-socket file at `path` is
     /// left in place and this returns an error.
     pub async fn bind(path: &Path) -> Result<Arc<Self>> {
+        Self::bind_identified(path, 0, "").await
+    }
+
+    /// Bind `path` and identify this process on the first frame of each connection.
+    pub async fn bind_identified(path: &Path, pid: u32, state_dir: &str) -> Result<Arc<Self>> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -111,7 +121,8 @@ impl WatchHub {
             dropped: Arc::clone(&dropped),
             path: path.to_path_buf(),
         });
-        tokio::spawn(accept_loop(listener, rx, attached));
+        let hello_state = state_dir.to_string();
+        tokio::spawn(accept_loop(listener, rx, attached, pid, hello_state));
         Ok(hub)
     }
 
@@ -150,6 +161,7 @@ impl WatchHub {
                 client: String::new(),
                 pid: 0,
                 remote: String::new(),
+                state_dir: String::new(),
             }
         });
     }
@@ -173,6 +185,7 @@ impl WatchHub {
             client: String::new(),
             pid: 0,
             remote: String::new(),
+            state_dir: String::new(),
         });
     }
 
@@ -195,6 +208,7 @@ impl WatchHub {
             client: client.to_string(),
             pid,
             remote: remote.to_string(),
+            state_dir: String::new(),
         });
     }
 
@@ -267,7 +281,10 @@ fn model_from_path(path: &str) -> String {
 }
 
 /// Read frames until the proxy closes the socket. Prints to stdout.
-pub async fn follow(path: &Path) -> Result<()> {
+///
+/// `expected_state` is the resolved `SYMVEIL_STATE`. When it is set, a hello
+/// whose state directory differs exits before any request frame is printed.
+pub async fn follow(path: &Path, expected_state: Option<&Path>) -> Result<()> {
     let mut announced = false;
     let stream = loop {
         match UnixStream::connect(path).await {
@@ -289,6 +306,31 @@ pub async fn follow(path: &Path) -> Result<()> {
         path.display()
     );
     let mut stream = stream;
+    let payload = read_frame(&mut stream).await?;
+    let hello: Event = serde_json::from_slice(&payload).context("watch frame")?;
+    if hello.kind != Kind::Hello {
+        anyhow::bail!("watch socket {} did not identify its proxy", path.display());
+    }
+    let shown_state = if hello.state_dir.is_empty() {
+        "(none)".to_string()
+    } else {
+        hello.state_dir.clone()
+    };
+    eprintln!(
+        "symveil watch: attached to pid {} state {}",
+        hello.pid, shown_state
+    );
+    if let Some(expected) = expected_state {
+        let wanted = expected.display().to_string();
+        if hello.state_dir != wanted {
+            anyhow::bail!(
+                "watch socket is from pid {} state {}, not {}. Not showing traffic.",
+                hello.pid,
+                shown_state,
+                wanted
+            );
+        }
+    }
     loop {
         let payload = read_frame(&mut stream).await?;
         let event: Event = serde_json::from_slice(&payload).context("watch frame")?;
@@ -299,6 +341,15 @@ pub async fn follow(path: &Path) -> Result<()> {
 
 pub fn render(event: &Event) -> String {
     match event.kind {
+        Kind::Hello => format!(
+            "attached  pid {}  state {}\n\n",
+            event.pid,
+            if event.state_dir.is_empty() {
+                "(none)"
+            } else {
+                &event.state_dir
+            }
+        ),
         Kind::Bypass => format!(
             "BYPASS detector  {} pid {}  {}\nThis is a detector, not enforcement. SymVeil does not sandbox the client.\nproxied={} refused={} dropped={}\n\n",
             event.client, event.pid, event.remote, event.proxied, event.refused, event.dropped
@@ -387,6 +438,8 @@ async fn accept_loop(
     listener: UnixListener,
     mut rx: mpsc::Receiver<Event>,
     attached: Arc<AtomicBool>,
+    pid: u32,
+    state_dir: String,
 ) {
     loop {
         let (mut stream, _) = match listener.accept().await {
@@ -397,6 +450,27 @@ async fn accept_loop(
                 break;
             }
         };
+        let hello = Event {
+            kind: Kind::Hello,
+            provider: String::new(),
+            host: String::new(),
+            path: String::new(),
+            model: String::new(),
+            bytes: 0,
+            redactions: 0,
+            body: String::new(),
+            truncated: false,
+            proxied: 0,
+            refused: 0,
+            dropped: 0,
+            client: String::new(),
+            pid,
+            remote: String::new(),
+            state_dir: state_dir.clone(),
+        };
+        if write_one(&mut stream, &hello).await.is_err() {
+            continue;
+        }
         attached.store(true, Ordering::Release);
         match write_frames(&mut stream, &mut rx).await {
             Ok(()) => {
@@ -408,6 +482,17 @@ async fn accept_loop(
             }
         }
     }
+}
+
+async fn write_one(stream: &mut UnixStream, event: &Event) -> Result<()> {
+    let payload = serde_json::to_vec(event).unwrap_or_default();
+    if payload.is_empty() || payload.len() > FRAME_CAP {
+        anyhow::bail!("watch frame is {} bytes", payload.len());
+    }
+    let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(&payload).await?;
+    Ok(())
 }
 
 async fn write_frames(stream: &mut UnixStream, rx: &mut mpsc::Receiver<Event>) -> Result<()> {

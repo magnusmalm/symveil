@@ -53,6 +53,10 @@ pub struct AppState {
     pub learned_off: bool,
     /// Local post-redaction view. Absent unless the proxy bound a watch socket.
     pub watch: Option<Arc<WatchHub>>,
+    /// Process id reported by `GET /health`. Zero until the binary sets it.
+    pub pid: u32,
+    /// Canonical `SYMVEIL_STATE` reported by `GET /health`. Empty when unset.
+    pub state_dir: String,
 }
 
 impl AppState {
@@ -73,6 +77,8 @@ impl AppState {
             audit: Arc::new(Mutex::new(audit)),
             learned_off: false,
             watch: None,
+            pid: 0,
+            state_dir: String::new(),
         })
     }
 
@@ -212,8 +218,19 @@ fn build_client_trusting_only(
     client_from_tls_config(timeout_secs, client_config_from_roots(roots)?)
 }
 
-async fn health() -> Response {
-    json_response(StatusCode::OK, r#"{"status":"ok"}"#)
+async fn health(State(state): State<AppState>) -> Response {
+    health_json(&state)
+}
+
+fn health_json(state: &AppState) -> Response {
+    let state_dir = serde_json::to_string(&state.state_dir).unwrap_or_else(|_| "\"\"".to_string());
+    json_response(
+        StatusCode::OK,
+        &format!(
+            r#"{{"status":"ok","pid":{},"state":{state_dir}}}"#,
+            state.pid
+        ),
+    )
 }
 
 async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Response {
@@ -228,7 +245,7 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
 
     let (provider, route) = match provider::resolve(&path) {
         Some(provider) => (provider, provider.route()),
-        None if path == "/health" => return health().await,
+        None if path == "/health" => return health_json(&state),
         None => {
             state.watch_refused("none", "", &path, 0);
             return error_response(StatusCode::NOT_FOUND, "symveil proxies /v1/* only");

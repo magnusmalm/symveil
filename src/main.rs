@@ -393,7 +393,18 @@ fn open_vault(root: &Path, cfg: &Config) -> Result<Vault> {
     }
     #[cfg(not(feature = "identifiers"))]
     {
-        eprintln!("no vault at {}; masking secrets only", vault_path.display());
+        let keywords = cfg.redact.keyword_terms.len();
+        if keywords == 0 {
+            eprintln!(
+                "no vault at {}; masking builtin secrets",
+                vault_path.display()
+            );
+        } else {
+            eprintln!(
+                "no vault at {}; masking builtin secrets and {keywords} keyword term(s)",
+                vault_path.display()
+            );
+        }
         Ok(Vault::create(vault_path))
     }
 }
@@ -556,6 +567,10 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     state.gemini_base = cfg.proxy.gemini_base.clone();
     state.gemini_code_assist_base = cfg.proxy.gemini_code_assist_base.clone();
     state.learned_off = cfg.redact.learned.is_off();
+    state.pid = std::process::id();
+    state.state_dir = symveil::config::resolved_state_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
 
     let addr: SocketAddr = format!("{}:{}", cfg.proxy.listen, cfg.proxy.port)
         .parse()
@@ -576,16 +591,22 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
         "  gemini cli  CODE_ASSIST_ENDPOINT=http://{bound} (Gemini CLI login; no /v1internal suffix)"
     );
     #[cfg(feature = "identifiers")]
-    if cfg.redact.pii.enabled() {
-        eprintln!("  masking     secrets, identifiers, and personal data");
+    let masking = if cfg.redact.pii.enabled() {
+        "secrets, identifiers, and personal data"
     } else {
-        eprintln!("  masking     secrets and identifiers");
-    }
+        "secrets and identifiers"
+    };
     #[cfg(not(feature = "identifiers"))]
-    if cfg.redact.pii.enabled() {
-        eprintln!("  masking     secrets and personal data");
+    let masking = if cfg.redact.pii.enabled() {
+        "secrets and personal data"
     } else {
-        eprintln!("  masking     secrets");
+        "secrets"
+    };
+    let keywords = cfg.redact.keyword_terms.len();
+    if keywords == 0 {
+        eprintln!("  masking     {masking}");
+    } else {
+        eprintln!("  masking     {masking}; {keywords} keyword term(s)");
     }
     eprintln!("  mode        {}", cfg.redact.mode);
     eprintln!("  binaries    {}", cfg.binary.mode);
@@ -595,7 +616,7 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     );
     eprintln!("  vault key   {key_line}");
     let watch_path = watch_socket(&audit_path);
-    match WatchHub::bind(&watch_path).await {
+    match WatchHub::bind_identified(&watch_path, state.pid, &state.state_dir).await {
         Ok(hub) => {
             eprintln!("  watch       {}", watch_path.display());
             eprintln!(
@@ -626,15 +647,20 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
 }
 
 async fn cmd_watch(args: WatchArgs) -> Result<()> {
+    let expected = symveil::config::resolved_state_dir();
+    if let Some(state) = &expected {
+        eprintln!("symveil watch: state dir {}", state.display());
+    }
     let path = match args.socket {
         Some(path) => path,
         None => {
-            let state = symveil::config::state_dir_from_env()
+            let state = expected
+                .as_ref()
                 .context("set SYMVEIL_STATE or pass --socket")?;
             state.join("watch.sock")
         }
     };
-    symveil::watch::follow(&path).await
+    symveil::watch::follow(&path, expected.as_deref()).await
 }
 
 fn watch_socket(audit_path: &Path) -> PathBuf {

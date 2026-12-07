@@ -169,6 +169,10 @@ async fn watch_shows_placeholders_and_hides_canaries() {
         .unwrap();
     assert_eq!(response.status(), 200);
 
+    let hello = read_frame(&mut watch);
+    assert_eq!(hello["kind"], "hello");
+    assert_eq!(hello["body"], "");
+    assert_canaries_absent("hello frame", &hello.to_string());
     let frame = read_frame(&mut watch);
     let text = frame.to_string();
     assert_eq!(frame["kind"], "proxied");
@@ -214,6 +218,10 @@ async fn watch_withholds_the_body_when_a_shape_is_refused() {
     let client_body = response.text().await.unwrap();
     assert_canaries_absent("refusal response", &client_body);
 
+    let hello = read_frame(&mut watch);
+    assert_eq!(hello["kind"], "hello");
+    assert_eq!(hello["body"], "");
+    assert_canaries_absent("hello frame", &hello.to_string());
     let frame = read_frame(&mut watch);
     assert_eq!(frame["kind"], "refused");
     assert_eq!(frame["body"], "");
