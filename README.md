@@ -147,6 +147,21 @@ export CODE_ASSIST_ENDPOINT=http://127.0.0.1:8787
 
 `x-goog-api-key`, `Authorization`, and a `key` query parameter are forwarded as opaque bytes and are not logged. `thoughtSignature` is copied byte-identical and is not redacted. A field the Gemini walk does not recognise refuses the request before it is forwarded. `streamGenerateContent` is restored as SSE (`alt=sse`) and as a JSON array, including a placeholder split across chunks. `scripts/symveil-up` prints these two variable names and the proxy origin while the proxy is up. The proxy does not sandbox the model. It masks configured terms in the request that leaves this machine.
 
+## Watch
+
+`symveil watch` prints each upstream request after redaction: provider, host, path, model, byte count, redaction count, and the forwarded body with `@@sv:…@@` placeholders highlighted. A running tally counts proxied and refused requests. Refusals withhold the body.
+
+The proxy binds `$SYMVEIL_STATE/watch.sock` with mode `0600`. The socket carries only the post-redaction bytes, and only while `symveil watch` is connected. With no watcher the proxy does not copy the body. A slow watcher fills a short queue; further frames are dropped and the request is still forwarded. The socket is local. It does not open a network port.
+
+```bash
+export SYMVEIL_STATE=/tmp/symveil-watch
+symveil watch
+```
+
+`--bypass-alarm` on `symveil proxy`, or `scripts/symveil-up --bypass-alarm`, reads `/proc` for `claude`, `gemini`, and `agy` and their child processes. A TCP connection to a port other than the proxy is printed on stderr and in `symveil watch`, with the remote host and port. That is a detector. It does not close the connection. SymVeil does not sandbox the client.
+
+Claude Code still opens its own connections for telemetry, error reports, and auto-updates unless you opt out. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` set to any non-empty value disables that nonessential traffic (setting it to `0` still disables it; unset it to allow the traffic again). `DISABLE_TELEMETRY` and `DISABLE_ERROR_REPORTING` are the narrower switches, and any non-empty value opts out. SymVeil does not set them. `scripts/symveil-up` prints the hint. The variable list is at <https://code.claude.com/docs/en/env-vars>. What the traffic contains is at <https://code.claude.com/docs/en/data-usage>.
+
 ## Upstream TLS
 
 The proxy's upstream client is reqwest with rustls and the aws-lc-rs provider. The first key-exchange group offered to `api.anthropic.com` and `api.openai.com` is the hybrid `X25519MLKEM768`. Classical `X25519`, `secp256r1`, and `secp384r1` remain when a server does not select the hybrid. Certificate checks use the Mozilla root set compiled into the binary, the same roots the previous rustls client used. Invalid certificates and hostnames are rejected.

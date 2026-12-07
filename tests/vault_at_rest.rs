@@ -116,7 +116,8 @@ async fn proxy_masks_a_secret_and_restores_it_after_restart() {
         vec![
             "audit.jsonl".to_string(),
             "vault.json".to_string(),
-            "vault.key".to_string()
+            "vault.key".to_string(),
+            "watch.sock".to_string()
         ]
     );
     #[cfg(unix)]
@@ -125,6 +126,7 @@ async fn proxy_masks_a_secret_and_restores_it_after_restart() {
         assert_eq!(mode_bits(&vault_path), 0o600);
         assert_eq!(mode_bits(&vault_key_path(&vault_path)), 0o600);
         assert_eq!(mode_bits(&symveil_dir.join("audit.jsonl")), 0o600);
+        assert_eq!(mode_bits(&symveil_dir.join("watch.sock")), 0o600);
     }
     assert!(
         !root.join(".symveil").exists(),
@@ -504,6 +506,10 @@ fn files_containing(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 stack.push(path);
+                continue;
+            }
+            // `watch.sock` is a socket. It has no file bytes to scan.
+            if !path.is_file() {
                 continue;
             }
             let bytes = std::fs::read(&path).unwrap();

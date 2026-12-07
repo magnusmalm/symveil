@@ -4,10 +4,13 @@
 # the proxy log, vault.json, and audit.jsonl. Those last two are not written
 # into the project. This script does not print keyword terms or request bodies.
 #
-# Usage: SYMVEIL_STATE=DIR scripts/symveil-up [claude args...]
-#        scripts/symveil-up DIR [claude args...]
+# Usage: SYMVEIL_STATE=DIR scripts/symveil-up [--bypass-alarm] [claude args...]
+#        scripts/symveil-up [--bypass-alarm] DIR [claude args...]
 # The proxy listens on 127.0.0.1:8787 unless SYMVEIL_PORT is set.
 # SYMVEIL_BIN overrides the release binary (tests).
+# --bypass-alarm warns when claude, gemini, or agy connects to a TCP port
+# other than the proxy. It is a detector. This script does not sandbox the client
+# and does not set Claude Code's telemetry variables.
 #
 # Claude Code 2.1.333 server-side auto-mode review sends action verdicts in
 # the response stream. Those verdicts are altered or dropped when they pass
@@ -25,11 +28,20 @@ script_dir=$(unset CDPATH; cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
 repo=$(cd -- "$script_dir/.." && pwd -P) || exit 1
 cwd=$(pwd -P) || exit 1
 
+bypass_alarm=0
+if [ "${1:-}" = "--bypass-alarm" ]; then
+  bypass_alarm=1
+  shift
+fi
 if [ $# -gt 0 ] && [ -d "$1" ]; then
   state_arg=$1
   shift
 else
   state_arg=${SYMVEIL_STATE:-}
+fi
+if [ "${1:-}" = "--bypass-alarm" ]; then
+  bypass_alarm=1
+  shift
 fi
 if [ -z "$state_arg" ]; then
   die "set SYMVEIL_STATE or pass the state directory"
@@ -223,17 +235,24 @@ trap 'exit 143' TERM
 if ! command -v setsid >/dev/null 2>&1; then
   die "setsid is required to stop the proxy"
 fi
-NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info \
-  setsid "$bin" proxy \
-    --repo "$cwd" \
-    --port "$port" \
-    --no-learned \
-    --keywords "$keywords" \
-    --anthropic-base https://api.anthropic.com \
-    --openai-base https://api.openai.com \
-    --gemini-base https://generativelanguage.googleapis.com \
-    --gemini-code-assist-base https://cloudcode-pa.googleapis.com \
-    >>"$log" 2>&1 &
+start_proxy() {
+  if [ "$bypass_alarm" -eq 1 ]; then
+    NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info \
+      setsid "$bin" proxy "$@" --bypass-alarm >>"$log" 2>&1 &
+  else
+    NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info \
+      setsid "$bin" proxy "$@" >>"$log" 2>&1 &
+  fi
+}
+start_proxy \
+  --repo "$cwd" \
+  --port "$port" \
+  --no-learned \
+  --keywords "$keywords" \
+  --anthropic-base https://api.anthropic.com \
+  --openai-base https://api.openai.com \
+  --gemini-base https://generativelanguage.googleapis.com \
+  --gemini-code-assist-base https://cloudcode-pa.googleapis.com
 proxy_pid=$!
 printf '%s\n' "$proxy_pid" > "$state/proxy.pid"
 chmod 600 "$state/proxy.pid" || true
@@ -260,6 +279,12 @@ fi
 proxy_started=1
 printf '%s\n' "symveil-up: gemini GOOGLE_GEMINI_BASE_URL=${origin} (Gemini CLI API-key mode and agy; no /v1beta suffix)"
 printf '%s\n' "symveil-up: gemini CODE_ASSIST_ENDPOINT=${origin} (Gemini CLI login; no /v1internal suffix)"
+printf '%s\n' "symveil-up: client traffic hint: Claude Code still opens its own connections unless you opt out. Set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC to any non-empty value (0 still disables it; unset it to allow the traffic), or set DISABLE_TELEMETRY and DISABLE_ERROR_REPORTING the same way. SymVeil does not set these. https://code.claude.com/docs/en/env-vars"
+if [ "$bypass_alarm" -eq 1 ]; then
+  printf '%s\n' "symveil-up: bypass alarm is on. It is a detector, not enforcement. SymVeil does not sandbox the client."
+else
+  printf '%s\n' "symveil-up: bypass alarm is off. Pass --bypass-alarm to warn when claude, gemini, or agy connects to a TCP port other than ${port}. It is a detector, not enforcement. SymVeil does not sandbox the client."
+fi
 export SYMVEIL_HOST=127.0.0.1
 export SYMVEIL_PORT="$port"
 unset SYMVEIL_PROXY || true
