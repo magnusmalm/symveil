@@ -1,0 +1,17 @@
+# Unmaintained crates with no fixed upgrade. Vulnerabilities are not ignored.
+# `cargo audit` still fails the build on any vulnerability.
+
+[advisories]
+ignore = [
+    # zvariant is unmaintained (RUSTSEC-2026-0370). No upgrade exists.
+    # It is pulled in by the Linux keyring stack. The vault key is still
+    # random and the file is encrypted; this warning is not a known defect
+    # in that encryption.
+    "RUSTSEC-2026-0370",
+    # zbus_names is unmaintained (RUSTSEC-2026-0371). Same keyring stack.
+    # No upgrade exists.
+    "RUSTSEC-2026-0371",
+    # zvariant_derive is unmaintained (RUSTSEC-2026-0372). Same keyring stack.
+    # No upgrade exists.
+    "RUSTSEC-2026-0372",
+]

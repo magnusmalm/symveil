@@ -105,6 +105,110 @@ fn learned_symbol_rule(rule: Option<&str>) -> bool {
     rule.is_some_and(|rule| rule.starts_with("learned-symbol-"))
 }
 
+/// How a field that is not rewritten is checked.
+enum SealPolicy {
+    /// Role, type, tool name, schema token. Learned symbols stay. A builtin
+    /// secret that is the whole value refuses.
+    Identifier,
+    /// Thinking text, reasoning summaries, metadata values, MCP command / args
+    /// / env, and unknown top-level objects. Any secret or learned symbol refuses.
+    Strict,
+}
+
+fn seal_policy(path: &str) -> SealPolicy {
+    let segs: Vec<&str> = path.split('.').filter(|seg| !seg.is_empty()).collect();
+    if segs.is_empty() || is_mcp_identifier(&segs) || is_thinking_config_enum(&segs) {
+        return SealPolicy::Identifier;
+    }
+    if is_thinking_text(&segs)
+        || is_summary_path(&segs)
+        || is_metadata_value(&segs)
+        || is_mcp_free_text(&segs)
+        || is_unknown_top_level(&segs)
+    {
+        SealPolicy::Strict
+    } else {
+        SealPolicy::Identifier
+    }
+}
+
+fn is_thinking_text(segs: &[&str]) -> bool {
+    segs.contains(&"content") && segs.last().copied() == Some("thinking")
+}
+
+fn is_thinking_config_enum(segs: &[&str]) -> bool {
+    segs.first().copied() == Some("thinking")
+        && matches!(segs.last().copied(), Some("type" | "display"))
+}
+
+fn is_summary_path(segs: &[&str]) -> bool {
+    segs.contains(&"summary")
+}
+
+fn is_metadata_value(segs: &[&str]) -> bool {
+    segs.iter()
+        .position(|seg| *seg == "metadata")
+        .is_some_and(|index| index + 1 < segs.len())
+}
+
+fn is_mcp_identifier(segs: &[&str]) -> bool {
+    if !segs.contains(&"mcp_servers") {
+        return false;
+    }
+    if segs
+        .iter()
+        .any(|seg| matches!(*seg, "command" | "args" | "env"))
+    {
+        return false;
+    }
+    matches!(segs.last().copied(), Some("name" | "type" | "id"))
+}
+
+fn is_mcp_free_text(segs: &[&str]) -> bool {
+    segs.contains(&"mcp_servers") && !is_mcp_identifier(segs)
+}
+
+fn is_unknown_top_level(segs: &[&str]) -> bool {
+    let Some(root) = segs.first().copied() else {
+        return false;
+    };
+    !(request_config_key(root) || known_structural_root(root))
+}
+
+fn known_structural_root(root: &str) -> bool {
+    matches!(
+        root,
+        "messages"
+            | "system"
+            | "instructions"
+            | "tools"
+            | "input"
+            | "max_tokens"
+            | "max_output_tokens"
+            | "temperature"
+            | "top_p"
+            | "stream"
+            | "metadata"
+            | "mcp_servers"
+            | "thinking"
+    )
+}
+
+/// A concealed path is returned to the client. A segment that is itself a
+/// builtin secret is replaced so the refusal does not repeat that value.
+fn scrub_concealed_path(path: &str) -> String {
+    path.split('.')
+        .map(|seg| {
+            if crate::secrets::builtin_whole_key(seg).is_some() {
+                "<key>"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 fn join_path(parent: &str, piece: &str) -> String {
     if parent.is_empty() {
         piece.to_string()
@@ -688,15 +792,45 @@ impl Engine {
         self.sealed_leak(&text)
     }
 
-    /// A keyword, or a vault term that is not a codename, in a field the
-    /// walker does not redact. Codenames stay out of this check so a name
-    /// term equal to a tool name still redacts prose and leaves the tool
-    /// name in place.
-    /// Keyword or non-codename vault term. Used for fields that must be
-    /// forwarded unchanged: a match refuses the request instead of rewriting
-    /// the field. Codenames are ignored, same as [`Self::sealed_leak`].
+    /// Identifier slot: a keyword, a non-codename vault term, or a builtin
+    /// secret that is the entire value. Learned symbols stay. The field is
+    /// not rewritten; a hit refuses the request.
     pub fn contains_configured_term(&mut self, text: &str) -> bool {
-        self.sealed_leak(text)
+        self.sealed_identifier(text)
+    }
+
+    /// Immutable free text that cannot be rewritten. Any secret-detector hit
+    /// or learned symbol refuses, including a term that is not in the vault yet.
+    pub(crate) fn contains_immutable_secret(&mut self, text: &str) -> bool {
+        self.sealed_strict(text)
+    }
+
+    fn sealed_identifier(&mut self, text: &str) -> bool {
+        self.sealed_leak(text) || crate::secrets::builtin_whole_key(text).is_some()
+    }
+
+    fn sealed_strict(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if crate::secrets::builtin_whole_key(text).is_some() {
+            return true;
+        }
+        self.plan(text).iter().any(|span| {
+            if span.rule.as_deref() == Some("keyword") || span.category == Category::Secret {
+                return true;
+            }
+            let matched = &text[span.start..span.end];
+            if learned_symbol_rule(span.rule.as_deref())
+                || learned_symbol_rule(self.vault.rule_of(matched))
+            {
+                return true;
+            }
+            match self.vault.category_of(matched) {
+                Some(Category::Codename) | None => false,
+                Some(_) => true,
+            }
+        })
     }
 
     fn sealed_leak(&mut self, text: &str) -> bool {
@@ -724,21 +858,31 @@ impl Engine {
     }
 
     fn note_sealed_string(&mut self, text: &str, path: &str) {
-        if self.sealed_leak(text) {
+        self.note_sealed(text, path, SealPolicy::Identifier);
+    }
+
+    fn note_sealed(&mut self, text: &str, path: &str, policy: SealPolicy) {
+        let hit = match policy {
+            SealPolicy::Identifier => self.sealed_identifier(text),
+            SealPolicy::Strict => self.sealed_strict(text),
+        };
+        if hit {
             self.push_concealed(if path.is_empty() { "request" } else { path });
         }
     }
 
     fn push_concealed(&mut self, path: &str) {
-        if !self.concealed_paths.iter().any(|item| item == path) {
-            self.concealed_paths.push(path.to_string());
+        let path = scrub_concealed_path(path);
+        if !self.concealed_paths.iter().any(|item| item == &path) {
+            self.concealed_paths.push(path);
         }
     }
 
     fn collect_sealed(&mut self, value: &Value, path: &str) {
+        let policy = seal_policy(path);
         match value {
-            Value::String(text) => self.note_sealed_string(text, path),
-            Value::Number(number) => self.note_sealed_string(&number.to_string(), path),
+            Value::String(text) => self.note_sealed(text, path, policy),
+            Value::Number(number) => self.note_sealed(&number.to_string(), path, policy),
             Value::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
                     let child = join_path(path, &index.to_string());
@@ -855,6 +999,9 @@ impl Engine {
             let child_kind = child_node(kind, &key, &child);
             let child_path = join_path(path, &key);
             let (redacted_key, key_hits) = if keep_keys {
+                if self.sealed_identifier(&key) {
+                    self.push_concealed(&join_path(path, &key));
+                }
                 (key.clone(), Vec::new())
             } else {
                 self.redact_key(&key)?
@@ -2091,8 +2238,9 @@ mod tests {
         );
     }
 
-    /// Learned symbols equal to protocol tokens. Free text loses them. Thinking,
-    /// roles, types, tool names, schemas, and other config keep them.
+    /// Learned symbols equal to protocol tokens. Free text loses them. Identifier
+    /// slots keep them. Thinking text, metadata values, and other immutable
+    /// free text refuse instead of forwarding the symbol.
     #[test]
     fn protocol_tokens_stay_when_a_learned_symbol_matches() {
         let words = [
@@ -2124,16 +2272,14 @@ mod tests {
             "temperature": 1,
             "service_tier": "auto",
             "thinking": {"type": "adaptive", "display": "enabled"},
-            "output_config": {"effort": "high", "speed": "medium"},
             "stop_sequences": ["END"],
-            "metadata": {"user_id": "user"},
             "mcp_servers": [{"type": "stdio", "name": "adaptive"}],
             "system": "adaptive enabled auto ephemeral user text medium high",
             "messages": [{
                 "role": "user",
                 "content": [
                     {"type": "text", "text": "adaptive enabled auto ephemeral user text medium high"},
-                    {"type": "thinking", "thinking": "adaptive stays here"},
+                    {"type": "thinking", "thinking": "ordinary note", "signature": "c2ln"},
                     {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"note": "adaptive"}},
                     {"type": "tool_result", "tool_use_id": "toolu_1", "content": "enabled result"}
                 ]
@@ -2159,16 +2305,13 @@ mod tests {
         assert_eq!(value["thinking"]["type"], "adaptive");
         assert_eq!(value["thinking"]["display"], "enabled");
         assert_eq!(value["service_tier"], "auto");
-        assert_eq!(value["output_config"]["effort"], "high");
-        assert_eq!(value["output_config"]["speed"], "medium");
-        assert_eq!(value["metadata"]["user_id"], "user");
         assert_eq!(value["mcp_servers"][0]["name"], "adaptive");
         assert_eq!(value["messages"][0]["role"], "user");
         assert_eq!(value["messages"][0]["content"][0]["type"], "text");
         assert_eq!(value["messages"][0]["content"][1]["type"], "thinking");
         assert_eq!(
             value["messages"][0]["content"][1]["thinking"],
-            "adaptive stays here"
+            "ordinary note"
         );
         assert_eq!(value["messages"][0]["content"][2]["name"], "Bash");
         assert_eq!(value["messages"][0]["content"][3]["tool_use_id"], "toolu_1");
@@ -2203,6 +2346,50 @@ mod tests {
         assert!(!result.contains("enabled"), "{result}");
         assert!(!prop.contains("high"), "{prop}");
         assert!(tool_token_ok(value["tools"][0]["name"].as_str().unwrap()));
+
+        let refused = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "assistant",
+                "content": [{
+                    "type": "thinking",
+                    "thinking": "adaptive stays here",
+                    "signature": "c2ln"
+                }]
+            }]
+        });
+        let err = engine
+            .redact_bytes(&serde_json::to_vec(&refused).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("thinking"), "{err}");
+        assert!(!err.contains("adaptive"), "{err}");
+
+        let metadata = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "metadata": {"user_id": "user"}
+        });
+        let err = engine
+            .redact_bytes(&serde_json::to_vec(&metadata).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("metadata.user_id"), "{err}");
+
+        let output_config = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "output_config": {"effort": "high"}
+        });
+        let err = engine
+            .redact_bytes(&serde_json::to_vec(&output_config).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("output_config.effort"), "{err}");
+        assert!(!err.contains("high"), "{err}");
     }
 
     #[test]
@@ -2352,6 +2539,107 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains(term), "{text}");
+    }
+
+    /// Empty vault. A credential that has never been stored still refuses in
+    /// immutable free text, and the bytes of that field are not rewritten.
+    #[test]
+    fn empty_vault_refuses_a_secret_in_mcp_command_or_thinking() {
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        let mut fresh = engine(RedactSection {
+            internal_domains: Vec::new(),
+            ..RedactSection::default()
+        });
+        let mcp = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "mcp_servers": [{"name": "tools", "type": "stdio", "command": secret}]
+        });
+        let err = fresh
+            .redact_bytes(&serde_json::to_vec(&mcp).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mcp_servers.0.command"), "{err}");
+        assert!(err.contains("refused"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+
+        let mut thinking = engine(RedactSection {
+            internal_domains: Vec::new(),
+            ..RedactSection::default()
+        });
+        let thought = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "assistant",
+                "content": [{
+                    "type": "thinking",
+                    "thinking": format!("use {secret}"),
+                    "signature": "c2ln"
+                }]
+            }]
+        });
+        let err = thinking
+            .redact_bytes(&serde_json::to_vec(&thought).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("messages.0.content.0.thinking"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+    }
+
+    #[test]
+    fn empty_vault_refuses_a_learned_symbol_only_in_thinking() {
+        let symbol = "zephyrbuf";
+        let mut learned = engine(RedactSection {
+            internal_domains: Vec::new(),
+            secrets: vec![SecretRule {
+                name: "learned-symbol-zephyrbuf".into(),
+                regex: r"\bzephyrbuf\b".into(),
+                action: None,
+            }],
+            ..RedactSection::default()
+        });
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "assistant",
+                "content": [{
+                    "type": "thinking",
+                    "thinking": format!("see {symbol}"),
+                    "signature": "c2ln"
+                }]
+            }]
+        });
+        let err = learned
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("messages.0.content.0.thinking"), "{err}");
+        assert!(!err.contains(symbol), "{err}");
+
+        // The same symbol in an identifier slot is not a refusal.
+        let mut names = engine(RedactSection {
+            internal_domains: Vec::new(),
+            secrets: vec![SecretRule {
+                name: "learned-symbol-zephyrbuf".into(),
+                regex: r"\bzephyrbuf\b".into(),
+                action: None,
+            }],
+            ..RedactSection::default()
+        });
+        let tool = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"name": symbol, "description": "runs things"}]
+        });
+        let (out, _) = names
+            .redact_bytes(&serde_json::to_vec(&tool).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["tools"][0]["name"], symbol);
     }
 
     #[test]

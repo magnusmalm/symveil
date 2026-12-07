@@ -31,9 +31,9 @@ reqwest = { version = "0.13", default-features = false, features = ["http2", "ru
 # Same rustls the reqwest backend uses. Groups and roots are set on the
 # ClientConfig in proxy.rs. `tls12` keeps the TLS 1.2 fallback.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
-webpki-roots = "1"
+webpki-roots = "1.0.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 symveil-detect = { path = "../symveil-detect" }
 sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
