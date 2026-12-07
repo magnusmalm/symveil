@@ -50,19 +50,49 @@ symveil_prepare() {
     exit 1
   }
 
-  if [ "${#symveil_health}" -gt 256 ]; then
+  # A state directory path has to fit. The cap still rejects a request body.
+  if [ "${#symveil_health}" -gt 4096 ]; then
     echo "symveil: proxy health check returned an unexpected body; not starting the client" >&2
     exit 1
   fi
 
-  symveil_ok='"status":"ok"'
-  case ${symveil_health} in
-    *"${symveil_ok}"*) ;;
-    *)
-      echo "symveil: proxy health check did not report status ok; not starting the client" >&2
-      exit 1
-      ;;
-  esac
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "symveil: python3 is required to read the proxy identity; not starting the client" >&2
+    exit 1
+  fi
+
+  symveil_expect_state=
+  if [ -n "${SYMVEIL_STATE:-}" ]; then
+    if [ -d "$SYMVEIL_STATE" ]; then
+      symveil_expect_state=$(unset CDPATH; cd -- "$SYMVEIL_STATE" && pwd -P) || exit 1
+    else
+      symveil_expect_state=$SYMVEIL_STATE
+    fi
+  fi
+
+  # Same identity as symveil-up: status ok, a positive pid, and a state
+  # directory. When SYMVEIL_STATE is set it has to match. A listener that only
+  # reports status is not this proxy.
+  printf '%s' "$symveil_health" | SYMVEIL_EXPECT_STATE="$symveil_expect_state" python3 -c '
+import json, os, sys
+raw = sys.stdin.read()
+try:
+    data = json.loads(raw)
+except Exception:
+    sys.exit(2)
+if data.get("status") != "ok":
+    sys.exit(2)
+pid = data.get("pid")
+state = data.get("state")
+if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not isinstance(state, str) or state == "":
+    sys.exit(2)
+expect = os.environ.get("SYMVEIL_EXPECT_STATE", "")
+if expect and state != expect:
+    sys.exit(2)
+' || {
+    echo "symveil: proxy health check did not identify this proxy; not starting the client" >&2
+    exit 1
+  }
 }
 
 # Executing this file does nothing useful. The launch scripts source it.

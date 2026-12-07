@@ -355,9 +355,7 @@ fn restore_gemini_part(
     let Some(map) = part.as_object() else {
         return;
     };
-    let signed = map.contains_key("thoughtSignature")
-        || map.contains_key("thought_signature")
-        || map.get("thought").and_then(Value::as_bool) == Some(true);
+    let signed = map.contains_key("thoughtSignature") || map.contains_key("thought_signature");
     if !signed {
         if let Some(Value::String(text)) = part.get_mut("text") {
             let next = emit(candidate, index, "text", text, closing);
@@ -1382,9 +1380,8 @@ fn restore_tree(
                 walk.unknown += count_unknown_value(value, map);
                 return;
             }
-            let seals_text = fields.contains_key("thoughtSignature")
-                || fields.contains_key("thought_signature")
-                || fields.get("thought").and_then(Value::as_bool) == Some(true);
+            let seals_text =
+                fields.contains_key("thoughtSignature") || fields.contains_key("thought_signature");
             let keys: Vec<String> = fields.keys().cloned().collect();
             for key in keys {
                 if key == "text" && seals_text {

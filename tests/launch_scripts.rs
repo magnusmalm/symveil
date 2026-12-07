@@ -10,6 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "synthetic-token-not-a-secret";
+/// Health body from a current proxy: pid and state, not status alone.
+const PROXY_HEALTH: &str = r#"{"status":"ok","pid":1,"state":"/symveil-state"}"#;
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -178,10 +180,39 @@ fn shellcheck_launch_scripts() {
 }
 
 #[test]
+fn claude_script_refuses_a_bare_status_body() {
+    let dir = temp_dir("launch-claude-bare");
+    install_fakes(&dir);
+    let health = spawn_health(r#"{"status":"ok"}"#);
+    let captured = run_script(
+        "symveil-claude",
+        &["--print", "hello world"],
+        &[
+            ("SYMVEIL_HOST", "127.0.0.1"),
+            ("SYMVEIL_PORT", &health.port.to_string()),
+            ("SYMVEIL_PROXY", ""),
+        ],
+        &dir,
+    );
+    assert_ne!(captured.status, 0, "stderr:\n{}", captured.stderr);
+    assert!(
+        captured.stderr.contains("not starting the client"),
+        "{}",
+        captured.stderr
+    );
+    assert!(
+        !dir.join("args").exists(),
+        "claude started against a bare status"
+    );
+    assert_no_token(&captured);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn claude_script_points_at_the_proxy_and_forwards_args() {
     let dir = temp_dir("launch-claude");
     install_fakes(&dir);
-    let health = spawn_health(r#"{"status":"ok"}"#);
+    let health = spawn_health(PROXY_HEALTH);
     let origin = format!("http://127.0.0.1:{}", health.port);
     let captured = run_script(
         "symveil-claude",
@@ -305,7 +336,7 @@ fn claude_script_refuses_settings_that_bypass_the_proxy() {
         ),
     )
     .unwrap();
-    let health = spawn_health(r#"{"status":"ok"}"#);
+    let health = spawn_health(PROXY_HEALTH);
     let origin = format!("http://127.0.0.1:{}", health.port);
     let output = Command::new(repo().join("scripts/symveil-claude"))
         .args(["-p", "hello"])
@@ -353,7 +384,7 @@ fn claude_script_allows_an_unrelated_settings_env_key() {
         format!("{{\"env\":{{\"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS\":\"{TOKEN}\"}}}}"),
     )
     .unwrap();
-    let health = spawn_health(r#"{"status":"ok"}"#);
+    let health = spawn_health(PROXY_HEALTH);
     let origin = format!("http://127.0.0.1:{}", health.port);
     let output = Command::new(repo().join("scripts/symveil-claude"))
         .args(["-p", "hello"])
@@ -393,7 +424,7 @@ fn claude_script_allows_an_unrelated_settings_env_key() {
 fn grok_script_disables_compression_and_uses_symveil_proxy() {
     let dir = temp_dir("launch-grok");
     install_fakes(&dir);
-    let health = spawn_health(r#"{"status":"ok"}"#);
+    let health = spawn_health(PROXY_HEALTH);
     let origin = format!("http://127.0.0.1:{}", health.port);
     let captured = run_script(
         "symveil-grok",
@@ -473,13 +504,13 @@ fn scripts_refuse_a_health_body_that_is_not_ok_and_hide_userinfo() {
     assert_ne!(captured.status, 0);
     assert_no_token(&captured);
     assert!(
-        captured.stderr.contains("did not report status ok"),
+        captured.stderr.contains("did not identify this proxy"),
         "{}",
         captured.stderr
     );
     assert!(!dir.join("args").exists());
 
-    let huge = format!("{{\"status\":\"ok\"{}}}", "x".repeat(300));
+    let huge = format!("{{\"status\":\"ok\"{}}}", "x".repeat(5000));
     // The health thread serves a static body. A second server covers the size cap.
     let dir2 = temp_dir("launch-huge-health");
     install_fakes(&dir2);
@@ -1239,7 +1270,7 @@ fi
 printf '%s\n' started > "${out}/started"
 "#,
     );
-    let health = spawn_health(r#"{"status":"ok"}"#);
+    let health = spawn_health(PROXY_HEALTH);
     let origin = format!("http://127.0.0.1:{}", health.port);
     let mut cmd = Command::new(repo().join("scripts/symveil-grok"));
     cmd.args(["-p", "Explain this repo."])
@@ -1287,7 +1318,7 @@ printf '%s\n' "${GROK_AGENT_HOST_INITIAL_MODEL:-}" > "${out}/model"
 printf '%s\n' "$@" > "${out}/args"
 "#,
     );
-    let health = spawn_health(r#"{"status":"ok"}"#);
+    let health = spawn_health(PROXY_HEALTH);
     let origin = format!("http://127.0.0.1:{}", health.port);
     let captured = run_script(
         "symveil-grok",

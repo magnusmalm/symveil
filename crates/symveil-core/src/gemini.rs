@@ -1,8 +1,10 @@
 //! Gemini request walk.
 //!
 //! `generateContent`, `streamGenerateContent`, and `countTokens` redact known
-//! free-text fields. `thoughtSignature` is copied unchanged and is not scanned.
-//! A key this walk does not name refuses the request. The body is not forwarded.
+//! free-text fields. Thought text is redacted unless a signature field is
+//! present. `thoughtSignature` itself is copied unchanged and is not scanned;
+//! the text beside it refuses on a secret or a learned symbol. A key this walk
+//! does not name refuses the request. The body is not forwarded.
 //!
 //! Code Assist bootstrap (`loadCodeAssist`, `onboardUser`) has no free-text
 //! field. Every string is an identifier: a configured term refuses the call.
@@ -210,16 +212,14 @@ fn walk_part(
     path: &str,
 ) -> Result<bool> {
     let map = expect_object(value, path)?;
-    let signed = map.contains_key("thoughtSignature")
-        || map.contains_key("thought_signature")
-        || map.get("thought").and_then(Value::as_bool) == Some(true);
+    let signed = map.contains_key("thoughtSignature") || map.contains_key("thought_signature");
     let keys: Vec<String> = map.keys().cloned().collect();
     for key in keys {
         let child_path = join(path, &key);
         let blocked = match key.as_str() {
             "text" => match map.get_mut(&key) {
                 Some(Value::String(text)) if signed => {
-                    seal_text(engine, text, &child_path)?;
+                    seal_immutable(engine, text, &child_path)?;
                     false
                 }
                 Some(Value::String(text)) => redact_owned(engine, text, hits)?,
@@ -560,7 +560,7 @@ fn walk_property_map(
     let map = expect_object(value, path)?;
     let keys: Vec<String> = map.keys().cloned().collect();
     for key in keys {
-        seal_text(engine, &key, &join(path, &key))?;
+        refuse_key(engine, &key, path)?;
         if walk_schema(engine, map.get_mut(&key), hits, &join(path, &key))? {
             return Ok(true);
         }
@@ -732,7 +732,7 @@ fn walk_labels(
     let map = expect_object(value, path)?;
     let keys: Vec<String> = map.keys().cloned().collect();
     for key in keys {
-        seal_text(engine, &key, &join(path, &key))?;
+        refuse_key(engine, &key, path)?;
         match map.get_mut(&key) {
             Some(Value::String(text)) => {
                 if redact_owned(engine, text, hits)? {
@@ -817,7 +817,7 @@ fn redact_value(
         Value::Object(map) => {
             let keys: Vec<String> = map.keys().cloned().collect();
             for key in keys {
-                seal_text(engine, &key, &join(path, &key))?;
+                refuse_key(engine, &key, path)?;
                 let Some(child) = map.get_mut(&key) else {
                     continue;
                 };
@@ -902,6 +902,22 @@ fn seal_text(engine: &mut Engine, text: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
+fn seal_immutable(engine: &mut Engine, text: &str, path: &str) -> Result<()> {
+    if engine.contains_immutable_secret(text) {
+        bail!("refused: 1 non-text field(s) contain a configured term ({path})");
+    }
+    Ok(())
+}
+
+/// Object keys are identifier slots. A builtin secret that is the whole key
+/// refuses. The key text is not copied into the error.
+fn refuse_key(engine: &mut Engine, key: &str, parent: &str) -> Result<()> {
+    if engine.contains_configured_term(key) {
+        bail!("refused: 1 non-text field(s) contain a configured term ({parent}.key)");
+    }
+    Ok(())
+}
+
 fn expect_bool(value: Option<&Value>, path: &str) -> Result<()> {
     match value {
         Some(Value::Bool(_)) => Ok(()),
@@ -928,5 +944,70 @@ fn join(parent: &str, piece: &str) -> String {
         piece.to_string()
     } else {
         format!("{parent}.{piece}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RedactSection;
+    use crate::redact::Engine;
+    use crate::vault::Vault;
+
+    const AWS: &str = "AKIAIOSFODNN7EXAMPLE";
+
+    fn engine() -> Engine {
+        Engine::new(
+            Vault::ephemeral(),
+            &RedactSection {
+                internal_domains: Vec::new(),
+                ..RedactSection::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn thought_text_without_a_signature_is_redacted() {
+        let mut engine = engine();
+        let body = serde_json::json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{"thought": true, "text": format!("key {AWS}")}]
+            }]
+        });
+        let (out, _) = redact_request(
+            &mut engine,
+            &serde_json::to_vec(&body).unwrap(),
+            "/v1beta/models/gemini-test:generateContent",
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(AWS), "{text}");
+    }
+
+    #[test]
+    fn a_secret_used_as_a_function_response_key_is_refused() {
+        let mut engine = engine();
+        let body = serde_json::json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "name": "read_file",
+                        "response": { AWS: "value" }
+                    }
+                }]
+            }]
+        });
+        let err = redact_request(
+            &mut engine,
+            &serde_json::to_vec(&body).unwrap(),
+            "/v1beta/models/gemini-test:generateContent",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("refused"), "{err}");
+        assert!(!err.contains(AWS), "{err}");
     }
 }
