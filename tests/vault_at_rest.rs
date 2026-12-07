@@ -1,6 +1,8 @@
 //! Vault file on disk: encryption, migration, and a proxy that refuses a bad key.
 
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -504,14 +506,27 @@ fn files_containing(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
         };
         for entry in entries {
             let path = entry.unwrap().path();
-            if path.is_dir() {
+            let meta = std::fs::symlink_metadata(&path)
+                .unwrap_or_else(|err| panic!("stat {}: {err}", path.display()));
+            let kind = meta.file_type();
+            if kind.is_dir() {
                 stack.push(path);
                 continue;
             }
-            // `watch.sock` is a socket. It has no file bytes to scan.
-            if !path.is_file() {
+            if is_socket(&kind) {
+                assert_eq!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("watch.sock"),
+                    "leak scan skipped a socket that is not watch.sock: {}",
+                    path.display()
+                );
                 continue;
             }
+            assert!(
+                kind.is_file(),
+                "leak scan refuses to skip non-regular file {}: {kind:?}",
+                path.display()
+            );
             let bytes = std::fs::read(&path).unwrap();
             if bytes.len() >= needle.len()
                 && bytes.windows(needle.len()).any(|window| window == needle)
@@ -521,6 +536,16 @@ fn files_containing(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+#[cfg(unix)]
+fn is_socket(kind: &std::fs::FileType) -> bool {
+    kind.is_socket()
+}
+
+#[cfg(not(unix))]
+fn is_socket(_kind: &std::fs::FileType) -> bool {
+    false
 }
 
 fn names_in(dir: &Path) -> Vec<String> {
