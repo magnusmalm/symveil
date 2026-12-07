@@ -14,6 +14,7 @@ use tokio::net::TcpListener;
 
 use crate::audit::AuditLog;
 use crate::config::Action;
+use crate::provider::{self, UpstreamBases};
 use crate::redact::{self, Engine};
 use crate::stream::SseRestorer;
 
@@ -43,6 +44,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub openai_base: String,
     pub anthropic_base: String,
+    pub gemini_base: String,
+    pub gemini_code_assist_base: String,
     pub audit: Arc<Mutex<AuditLog>>,
     /// Learned rules were not loaded. The high-redaction warning then uses
     /// the relative threshold and counts keyword, vault, and detector hits.
@@ -62,6 +65,8 @@ impl AppState {
             http: build_client(timeout_secs)?,
             openai_base,
             anthropic_base,
+            gemini_base: "https://generativelanguage.googleapis.com".to_string(),
+            gemini_code_assist_base: "https://cloudcode-pa.googleapis.com".to_string(),
             audit: Arc::new(Mutex::new(audit)),
             learned_off: false,
         })
@@ -73,20 +78,12 @@ pub enum Route {
     Health,
     OpenAi,
     Anthropic,
+    Gemini,
     Unknown,
 }
 
 pub fn classify(path: &str) -> Route {
-    if path == "/health" {
-        return Route::Health;
-    }
-    if path == "/v1/messages" || path.starts_with("/v1/messages/") {
-        return Route::Anthropic;
-    }
-    if path == "/v1" || path.starts_with("/v1/") {
-        return Route::OpenAi;
-    }
-    Route::Unknown
+    provider::classify(path)
 }
 
 pub async fn serve(listener: TcpListener, state: AppState) -> Result<()> {
@@ -197,14 +194,24 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     let path = req.uri().path().to_string();
     let headers = req.headers().clone();
 
-    let base = match classify(&path) {
-        Route::Health => return health().await,
-        Route::Unknown => {
+    let (provider, route) = match provider::resolve(&path) {
+        Some(provider) => (provider, provider.route()),
+        None if path == "/health" => return health().await,
+        None => {
             return error_response(StatusCode::NOT_FOUND, "symveil proxies /v1/* only");
         }
-        Route::OpenAi => state.openai_base.clone(),
-        Route::Anthropic => state.anthropic_base.clone(),
     };
+    let base = provider
+        .upstream(
+            &path,
+            &UpstreamBases {
+                openai: &state.openai_base,
+                anthropic: &state.anthropic_base,
+                gemini: &state.gemini_base,
+                gemini_code_assist: &state.gemini_code_assist_base,
+            },
+        )
+        .to_string();
 
     let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
         Ok(body) => body,
@@ -226,17 +233,17 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     };
     let request_encoding = prepared.coding;
     let decoded = prepared.body;
-    let wants_stream = request_wants_stream(&decoded);
+    let wants_stream = request_wants_stream(&decoded) || provider.expects_stream(&path);
 
     let (redacted, hits, map, binaries, vault_entries) = {
         let mut engine = state.engine.lock().unwrap_or_else(|err| err.into_inner());
-        let redacted = match engine.redact_bytes(&decoded) {
+        let redacted = match provider.redact(&mut engine, &decoded, &path) {
             Ok(pair) => pair,
             Err(err) => {
                 let message = err.to_string();
                 if let Some(rest) = message.strip_prefix("refused: ") {
                     tracing::warn!(path = %path, "{rest}");
-                    return block_response(classify(&path), rest);
+                    return block_response(route, rest);
                 }
                 return error_response(StatusCode::BAD_REQUEST, &format!("redact: {message}"));
             }
@@ -269,7 +276,7 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     if redact::contains_block(&hits) {
         let message = redact::block_message(&hits);
         tracing::warn!(path = %path, message = %message, "blocked request");
-        return block_response(classify(&path), &message);
+        return block_response(route, &message);
     }
 
     for hit in hits.iter().filter(|hit| hit.action == Action::Warn) {
@@ -294,7 +301,7 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
     }
     // api.x.ai rejects include values the subscription host accepts. The
     // rewrite is structural and runs only for that host, after redaction.
-    let redacted = forward_body(&base, &path, redacted);
+    let redacted = provider.rewrite(&base, &path, redacted);
 
     let url = join_url(&base, &path_and_query);
     let upstream_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
@@ -388,8 +395,11 @@ async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Res
             );
         }
     };
-    let (restored, count, unknown) =
-        crate::stream::restore_response_body(&bytes, &map, json_escape);
+    let (restored, count, unknown) = if route == Route::Gemini {
+        crate::stream::restore_gemini_body(&bytes, &map, json_escape)
+    } else {
+        crate::stream::restore_response_body(&bytes, &map, json_escape)
+    };
     log_unknown_placeholders(&path, unknown);
     if count > 0 {
         if let Ok(mut audit) = state.audit.lock() {
@@ -573,7 +583,7 @@ fn join_url(base: &str, path_and_query: &str) -> String {
 /// Those two entries are removed only when the configured upstream host is
 /// `api.x.ai`. Other hosts, including the subscription proxy, keep `include`.
 /// Input items, including a reasoning item's `encrypted_content`, are not rewritten.
-fn forward_body(base: &str, path: &str, body: Vec<u8>) -> Vec<u8> {
+pub(crate) fn forward_body(base: &str, path: &str, body: Vec<u8>) -> Vec<u8> {
     if path == "/v1/responses" && responses_upstream_is_xai_api(base) {
         normalize_xai_responses_body(body)
     } else {
@@ -726,6 +736,13 @@ fn block_body(route: Route, message: &str) -> String {
             "error": {
                 "type": "invalid_request_error",
                 "message": message,
+            }
+        }),
+        Route::Gemini => serde_json::json!({
+            "error": {
+                "code": 400,
+                "message": message,
+                "status": "INVALID_ARGUMENT"
             }
         }),
         Route::OpenAi | Route::Health | Route::Unknown => serde_json::json!({

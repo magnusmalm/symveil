@@ -42,6 +42,8 @@ const CODE_PII_OFF: &str = "pii_off";
 const CODE_TERMS_EMPTY: &str = "terms_empty";
 const CODE_UNKNOWN_KEY: &str = "unknown_key";
 const CODE_UPSTREAM_ANTHROPIC: &str = "upstream_anthropic";
+const CODE_UPSTREAM_GEMINI: &str = "upstream_gemini";
+const CODE_UPSTREAM_GEMINI_CODE_ASSIST: &str = "upstream_gemini_code_assist";
 const CODE_UPSTREAM_OPENAI: &str = "upstream_openai";
 const CODE_VAULT_GIT: &str = "vault_git";
 const CODE_VAULT_MODE: &str = "vault_mode";
@@ -56,6 +58,8 @@ pub struct Request {
     pub port: Option<u16>,
     pub openai_base: Option<String>,
     pub anthropic_base: Option<String>,
+    pub gemini_base: Option<String>,
+    pub gemini_code_assist_base: Option<String>,
     /// When set, the report includes per-phase durations and the learned file
     /// size. The line is counts and times only.
     pub timings: bool,
@@ -145,6 +149,8 @@ pub struct Report {
     keyword_path: Option<String>,
     openai_base: String,
     anthropic_base: String,
+    gemini_base: String,
+    gemini_code_assist_base: String,
     listen: String,
     port: u16,
     port_free: bool,
@@ -188,6 +194,8 @@ impl Report {
         push_line(&mut out, "keywords", &keywords_text(self));
         push_line(&mut out, "openai", &self.openai_base);
         push_line(&mut out, "anthropic", &self.anthropic_base);
+        push_line(&mut out, "gemini", &self.gemini_base);
+        push_line(&mut out, "code_assist", &self.gemini_code_assist_base);
         push_line(
             &mut out,
             "port",
@@ -244,6 +252,8 @@ impl Report {
             "upstream": {
                 "openai_base": self.openai_base,
                 "anthropic_base": self.anthropic_base,
+                "gemini_base": self.gemini_base,
+                "gemini_code_assist_base": self.gemini_code_assist_base,
             },
             "listen": self.listen,
             "port": self.port,
@@ -258,6 +268,8 @@ impl Report {
                 "home_paths": self.home_paths,
                 "openai_base": self.openai_base,
                 "anthropic_base": self.anthropic_base,
+                "gemini_base": self.gemini_base,
+                "gemini_code_assist_base": self.gemini_code_assist_base,
                 "vault": self.vault.path,
                 "audit_log": self.audit_log.path,
                 "audit_buffered": self.audit_buffered,
@@ -566,6 +578,8 @@ pub fn inspect(request: &Request) -> Result<Report> {
         keyword_path: cfg.redact.keywords.clone(),
         openai_base: display_base(&cfg.proxy.openai_base),
         anthropic_base: display_base(&cfg.proxy.anthropic_base),
+        gemini_base: display_base(&cfg.proxy.gemini_base),
+        gemini_code_assist_base: display_base(&cfg.proxy.gemini_code_assist_base),
         listen: cfg.proxy.listen.clone(),
         port: cfg.proxy.port,
         port_free,
@@ -619,6 +633,12 @@ fn apply_overrides(cfg: &mut Config, request: &Request) {
     }
     if let Some(base) = &request.anthropic_base {
         cfg.proxy.anthropic_base = base.clone();
+    }
+    if let Some(base) = &request.gemini_base {
+        cfg.proxy.gemini_base = base.clone();
+    }
+    if let Some(base) = &request.gemini_code_assist_base {
+        cfg.proxy.gemini_code_assist_base = base.clone();
     }
 }
 
@@ -846,6 +866,17 @@ fn collect_warnings(facts: Facts<'_>) -> Vec<Warning> {
         CODE_UPSTREAM_ANTHROPIC,
         "anthropic",
         &cfg.proxy.anthropic_base,
+    ) {
+        warnings.push(warning);
+    }
+    if let Some(warning) = upstream_warning(CODE_UPSTREAM_GEMINI, "gemini", &cfg.proxy.gemini_base)
+    {
+        warnings.push(warning);
+    }
+    if let Some(warning) = upstream_warning(
+        CODE_UPSTREAM_GEMINI_CODE_ASSIST,
+        "gemini_code_assist",
+        &cfg.proxy.gemini_code_assist_base,
     ) {
         warnings.push(warning);
     }

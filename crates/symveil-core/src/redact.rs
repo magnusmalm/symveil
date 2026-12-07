@@ -692,6 +692,13 @@ impl Engine {
     /// walker does not redact. Codenames stay out of this check so a name
     /// term equal to a tool name still redacts prose and leaves the tool
     /// name in place.
+    /// Keyword or non-codename vault term. Used for fields that must be
+    /// forwarded unchanged: a match refuses the request instead of rewriting
+    /// the field. Codenames are ignored, same as [`Self::sealed_leak`].
+    pub fn contains_configured_term(&mut self, text: &str) -> bool {
+        self.sealed_leak(text)
+    }
+
     fn sealed_leak(&mut self, text: &str) -> bool {
         if text.is_empty() {
             return false;

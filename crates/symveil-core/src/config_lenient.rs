@@ -78,6 +78,8 @@ fn proxy_schema() -> Schema {
         ("port", Schema::Any),
         ("openai_base", Schema::Any),
         ("anthropic_base", Schema::Any),
+        ("gemini_base", Schema::Any),
+        ("gemini_code_assist_base", Schema::Any),
         ("timeout_secs", Schema::Any),
         ("audit_log", Schema::Any),
         ("audit_buffered", Schema::Any),

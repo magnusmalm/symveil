@@ -29,6 +29,14 @@ fn default_anthropic() -> String {
     "https://api.anthropic.com".to_string()
 }
 
+fn default_gemini() -> String {
+    "https://generativelanguage.googleapis.com".to_string()
+}
+
+fn default_gemini_code_assist() -> String {
+    "https://cloudcode-pa.googleapis.com".to_string()
+}
+
 fn default_timeout() -> u64 {
     900
 }
@@ -89,6 +97,12 @@ pub struct ProxySection {
     pub openai_base: String,
     #[serde(default = "default_anthropic")]
     pub anthropic_base: String,
+    /// Generative Language origin. No `/v1beta` suffix.
+    #[serde(default = "default_gemini")]
+    pub gemini_base: String,
+    /// Gemini CLI Code Assist origin. No `/v1internal` suffix.
+    #[serde(default = "default_gemini_code_assist")]
+    pub gemini_code_assist_base: String,
     /// Overall upstream timeout. Zero waits without a deadline.
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
@@ -110,6 +124,8 @@ impl Default for ProxySection {
             port: default_port(),
             openai_base: default_openai(),
             anthropic_base: default_anthropic(),
+            gemini_base: default_gemini(),
+            gemini_code_assist_base: default_gemini_code_assist(),
             timeout_secs: default_timeout(),
             audit_log: default_audit(),
             audit_buffered: default_audit_buffered(),
