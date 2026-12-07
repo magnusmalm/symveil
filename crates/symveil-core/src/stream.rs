@@ -164,6 +164,373 @@ pub fn restore_response_body(
     }
 }
 
+/// Restore a Gemini `generateContent` body or a JSON array of streamed
+/// responses. Placeholders split across array elements of the same part are
+/// joined. `thoughtSignature` is not read.
+pub fn restore_gemini_body(
+    bytes: &[u8],
+    map: &HashMap<String, String>,
+    json_escape: bool,
+) -> (Vec<u8>, usize, usize) {
+    let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
+        return restore_bytes(bytes, map, json_escape);
+    };
+    let mut carry = GeminiCarry::new(map.clone());
+    match &mut value {
+        Value::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                carry.push_document(item, index);
+            }
+        }
+        other => carry.push_document(other, 0),
+    }
+    carry.finish_into(&mut value);
+    match serde_json::to_vec(&value) {
+        Ok(out) => (out, carry.restored_count(), carry.unknown_count()),
+        Err(_) => restore_bytes(bytes, map, json_escape),
+    }
+}
+
+struct GeminiCarry {
+    map: HashMap<String, String>,
+    lanes: HashMap<GeminiLane, StreamRestorer>,
+    last: HashMap<GeminiLane, GeminiLoc>,
+    doc: usize,
+    wrapped: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GeminiLane {
+    candidate: u64,
+    part: u64,
+    path: String,
+}
+
+#[derive(Clone)]
+struct GeminiLoc {
+    doc: usize,
+    wrapped: bool,
+}
+
+impl GeminiCarry {
+    fn new(map: HashMap<String, String>) -> Self {
+        Self {
+            map,
+            lanes: HashMap::new(),
+            last: HashMap::new(),
+            doc: 0,
+            wrapped: false,
+        }
+    }
+
+    fn push_document(&mut self, value: &mut Value, doc: usize) {
+        self.doc = doc;
+        self.wrapped = value
+            .get("response")
+            .and_then(|item| item.get("candidates"))
+            .is_some();
+        let map = self.map.clone();
+        let doc_index = self.doc;
+        let wrapped = self.wrapped;
+        restore_gemini_document(value, &mut |candidate, part, path, text, closing| {
+            let id = GeminiLane {
+                candidate,
+                part,
+                path: path.to_string(),
+            };
+            if !self.lanes.contains_key(&id) {
+                self.lanes
+                    .insert(id.clone(), StreamRestorer::new(map.clone(), false));
+            }
+            let emit = {
+                let lane = self
+                    .lanes
+                    .get_mut(&id)
+                    .expect("gemini lane was just inserted");
+                let mut emit = lane.push(text);
+                if closing {
+                    emit.push_str(&lane.finish());
+                }
+                emit
+            };
+            self.last.insert(
+                id,
+                GeminiLoc {
+                    doc: doc_index,
+                    wrapped,
+                },
+            );
+            emit
+        });
+    }
+
+    fn finish_into(&mut self, root: &mut Value) {
+        let keys: Vec<GeminiLane> = self.lanes.keys().cloned().collect();
+        for key in keys {
+            let tail = {
+                let Some(lane) = self.lanes.get_mut(&key) else {
+                    continue;
+                };
+                lane.finish()
+            };
+            if tail.is_empty() {
+                continue;
+            }
+            let Some(loc) = self.last.get(&key).cloned() else {
+                continue;
+            };
+            if let Some(slot) = gemini_string_slot(root, &loc, &key) {
+                slot.push_str(&tail);
+            }
+        }
+    }
+
+    fn restored_count(&self) -> usize {
+        self.lanes.values().map(StreamRestorer::restored).sum()
+    }
+
+    fn unknown_count(&self) -> usize {
+        self.lanes.values().map(StreamRestorer::unknown).sum()
+    }
+}
+
+fn gemini_shaped(value: &Value) -> bool {
+    value.get("candidates").is_some()
+        || value
+            .get("response")
+            .and_then(|item| item.get("candidates"))
+            .is_some()
+}
+
+fn restore_gemini_document(
+    value: &mut Value,
+    emit: &mut dyn FnMut(u64, u64, &str, &str, bool) -> String,
+) {
+    let wrapped = value
+        .get("response")
+        .and_then(|item| item.get("candidates"))
+        .is_some();
+    let root = if wrapped {
+        value.get_mut("response").expect("gemini response wrapper")
+    } else {
+        value
+    };
+    let Some(candidates) = root.get_mut("candidates").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for (candidate_index, candidate) in candidates.iter_mut().enumerate() {
+        let closing = candidate
+            .get("finishReason")
+            .and_then(Value::as_str)
+            .is_some()
+            || candidate
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .is_some();
+        let Some(parts) = candidate
+            .pointer_mut("/content/parts")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for (part_index, part) in parts.iter_mut().enumerate() {
+            restore_gemini_part(
+                part,
+                candidate_index as u64,
+                part_index as u64,
+                closing,
+                emit,
+            );
+        }
+    }
+}
+
+fn restore_gemini_part(
+    part: &mut Value,
+    candidate: u64,
+    index: u64,
+    closing: bool,
+    emit: &mut dyn FnMut(u64, u64, &str, &str, bool) -> String,
+) {
+    let Some(map) = part.as_object() else {
+        return;
+    };
+    let signed = map.contains_key("thoughtSignature")
+        || map.contains_key("thought_signature")
+        || map.get("thought").and_then(Value::as_bool) == Some(true);
+    if !signed {
+        if let Some(Value::String(text)) = part.get_mut("text") {
+            let next = emit(candidate, index, "text", text, closing);
+            *text = next;
+        }
+    }
+    if let Some(args) = part.pointer_mut("/functionCall/args") {
+        restore_gemini_strings(args, candidate, index, "args", closing, emit);
+    } else if let Some(args) = part.pointer_mut("/function_call/args") {
+        restore_gemini_strings(args, candidate, index, "args", closing, emit);
+    }
+    if let Some(response) = part.pointer_mut("/functionResponse/response") {
+        restore_gemini_strings(response, candidate, index, "response", closing, emit);
+    } else if let Some(response) = part.pointer_mut("/function_response/response") {
+        restore_gemini_strings(response, candidate, index, "response", closing, emit);
+    }
+    if let Some(Value::String(text)) = part.pointer_mut("/executableCode/code") {
+        let next = emit(candidate, index, "code", text, closing);
+        *text = next;
+    }
+    if let Some(Value::String(text)) = part.pointer_mut("/codeExecutionResult/output") {
+        let next = emit(candidate, index, "output", text, closing);
+        *text = next;
+    }
+}
+
+fn restore_gemini_strings(
+    value: &mut Value,
+    candidate: u64,
+    part: u64,
+    path: &str,
+    closing: bool,
+    emit: &mut dyn FnMut(u64, u64, &str, &str, bool) -> String,
+) {
+    match value {
+        Value::String(text) => {
+            let next = emit(candidate, part, path, text, closing);
+            *text = next;
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                let child = format!("{path}.{index}");
+                restore_gemini_strings(item, candidate, part, &child, closing, emit);
+            }
+        }
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                let Some(child) = map.get_mut(&key) else {
+                    continue;
+                };
+                let child_path = format!("{path}.{key}");
+                restore_gemini_strings(child, candidate, part, &child_path, closing, emit);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn gemini_continuation(candidate: u64, part: u64, path: &str, tail: &str) -> Value {
+    let mut parts = Vec::new();
+    for _ in 0..part {
+        parts.push(Value::Null);
+    }
+    parts.push(gemini_part_value(path, tail));
+    let mut candidates = Vec::new();
+    for _ in 0..candidate {
+        candidates.push(Value::Null);
+    }
+    candidates.push(serde_json::json!({ "content": { "parts": parts } }));
+    serde_json::json!({ "candidates": candidates })
+}
+
+fn gemini_part_value(path: &str, tail: &str) -> Value {
+    if path == "text" {
+        return serde_json::json!({ "text": tail });
+    }
+    if path == "code" {
+        return serde_json::json!({ "executableCode": { "code": tail } });
+    }
+    if path == "output" {
+        return serde_json::json!({ "codeExecutionResult": { "output": tail } });
+    }
+    if let Some(rest) = path.strip_prefix("args.") {
+        return serde_json::json!({ "functionCall": { "args": nest_tail(rest, tail) } });
+    }
+    if let Some(rest) = path.strip_prefix("response.") {
+        return serde_json::json!({ "functionResponse": { "response": nest_tail(rest, tail) } });
+    }
+    serde_json::json!({ "text": tail })
+}
+
+fn nest_tail(path: &str, tail: &str) -> Value {
+    let mut keys: Vec<&str> = path.split('.').filter(|key| !key.is_empty()).collect();
+    let Some(leaf) = keys.pop() else {
+        return Value::String(tail.to_string());
+    };
+    let mut node = serde_json::json!({ leaf: tail });
+    for key in keys.into_iter().rev() {
+        node = serde_json::json!({ key: node });
+    }
+    node
+}
+
+fn gemini_string_slot<'a>(
+    root: &'a mut Value,
+    loc: &GeminiLoc,
+    lane: &GeminiLane,
+) -> Option<&'a mut String> {
+    let document = match root {
+        Value::Array(items) => items.get_mut(loc.doc)?,
+        other if loc.doc == 0 => other,
+        _ => return None,
+    };
+    let body = if loc.wrapped {
+        document.get_mut("response")?
+    } else {
+        document
+    };
+    let candidate = body
+        .get_mut("candidates")?
+        .as_array_mut()?
+        .get_mut(lane.candidate as usize)?;
+    let part = candidate
+        .pointer_mut("/content/parts")?
+        .as_array_mut()?
+        .get_mut(lane.part as usize)?;
+    match lane.path.as_str() {
+        "text" => string_field(part, "text"),
+        "code" => part
+            .get_mut("executableCode")
+            .and_then(|code| string_field(code, "code")),
+        "output" => part
+            .get_mut("codeExecutionResult")
+            .and_then(|result| string_field(result, "output")),
+        other => {
+            let (owner, rest) = if let Some(rest) = other.strip_prefix("args.") {
+                (part.pointer_mut("/functionCall/args")?, rest)
+            } else {
+                let rest = other.strip_prefix("response.")?;
+                (part.pointer_mut("/functionResponse/response")?, rest)
+            };
+            descend_string(owner, rest)
+        }
+    }
+}
+
+fn string_field<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut String> {
+    match value.get_mut(key)? {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn descend_string<'a>(value: &'a mut Value, path: &str) -> Option<&'a mut String> {
+    let (head, tail) = match path.split_once('.') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (path, None),
+    };
+    let child = if let Ok(index) = head.parse::<usize>() {
+        value.as_array_mut()?.get_mut(index)?
+    } else {
+        value.as_object_mut()?.get_mut(head)?
+    };
+    match tail {
+        Some(tail) => descend_string(child, tail),
+        None => match child {
+            Value::String(text) => Some(text),
+            _ => None,
+        },
+    }
+}
+
 pub fn placeholder_ranges(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut ranges = Vec::new();
@@ -420,6 +787,11 @@ enum StreamId {
         index: u64,
         field: AnthropicField,
     },
+    Gemini {
+        candidate: u64,
+        part: u64,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -563,7 +935,9 @@ impl SseRestorer {
     }
 
     fn restore_value(&mut self, value: &mut Value, sse_event: Option<&str>) -> String {
-        let prefixes = if value.get("choices").is_some() {
+        let prefixes = if gemini_shaped(value) {
+            self.restore_gemini_sse(value, sse_event)
+        } else if value.get("choices").is_some() {
             self.restore_chat(value, sse_event)
         } else if let Some(kind) = value
             .get("type")
@@ -620,6 +994,24 @@ impl SseRestorer {
         ) {
             return self.flush_where(|id| matches!(id, StreamId::Response { .. }));
         }
+        String::new()
+    }
+
+    fn restore_gemini_sse(&mut self, value: &mut Value, sse_event: Option<&str>) -> String {
+        let event = sse_event.map(str::to_string);
+        restore_gemini_document(value, &mut |candidate, part, path, text, closing| {
+            self.push_lane(
+                StreamId::Gemini {
+                    candidate,
+                    part,
+                    path: path.to_string(),
+                },
+                text,
+                event.as_deref(),
+                None,
+                closing,
+            )
+        });
         String::new()
     }
 
@@ -778,7 +1170,9 @@ impl SseRestorer {
             | StreamId::ChatReasoning { choice: found }
             | StreamId::ChatToolArgs { choice: found, .. }
             | StreamId::ChatToolName { choice: found, .. } => *found == choice,
-            StreamId::Response { .. } | StreamId::Anthropic { .. } => false,
+            StreamId::Response { .. } | StreamId::Anthropic { .. } | StreamId::Gemini { .. } => {
+                false
+            }
         })
     }
 
@@ -856,6 +1250,7 @@ fn lane_escapes(id: &StreamId) -> bool {
         | StreamId::ChatToolName { .. } => false,
         StreamId::Anthropic { field, .. } => matches!(field, AnthropicField::PartialJson),
         StreamId::Response { kind, .. } => kind.contains("arguments"),
+        StreamId::Gemini { .. } => false,
     }
 }
 
@@ -923,6 +1318,14 @@ fn continuation_frame(
             fields.insert("delta".to_string(), Value::String(tail.to_string()));
             (sse_event.map(str::to_string), Value::Object(fields))
         }
+        StreamId::Gemini {
+            candidate,
+            part,
+            path,
+        } => (
+            sse_event.map(str::to_string),
+            gemini_continuation(*candidate, *part, path, tail),
+        ),
         StreamId::Anthropic { index, field } => {
             let delta = match field {
                 AnthropicField::Text => serde_json::json!({"type": "text_delta", "text": tail}),
@@ -979,8 +1382,17 @@ fn restore_tree(
                 walk.unknown += count_unknown_value(value, map);
                 return;
             }
+            let seals_text = fields.contains_key("thoughtSignature")
+                || fields.contains_key("thought_signature")
+                || fields.get("thought").and_then(Value::as_bool) == Some(true);
             let keys: Vec<String> = fields.keys().cloned().collect();
             for key in keys {
+                if key == "text" && seals_text {
+                    if let Some(child) = fields.get(&key) {
+                        walk.unknown += count_unknown_value(child, map);
+                    }
+                    continue;
+                }
                 if sealed_response_key(ty.as_deref().or(parent_type), &key) {
                     if let Some(child) = fields.get(&key) {
                         walk.unknown += count_unknown_value(child, map);
@@ -1025,9 +1437,10 @@ fn sealed_delta(kind: &str) -> bool {
 
 fn sealed_response_key(parent_type: Option<&str>, key: &str) -> bool {
     match key {
-        "signature" | "encrypted_content" | "reasoning_content" | "citations" | "thinking"
-        | "summary" | "metadata" | "mcp_servers" | "name" | "id" | "role" | "type" | "model"
-        | "tool_use_id" | "tool_call_id" | "call_id" => true,
+        "signature" | "thoughtSignature" | "thought_signature" | "encrypted_content"
+        | "reasoning_content" | "citations" | "thinking" | "summary" | "metadata"
+        | "mcp_servers" | "name" | "id" | "role" | "type" | "model" | "tool_use_id"
+        | "tool_call_id" | "call_id" => true,
         "data" if parent_type == Some("redacted_thinking") => true,
         "input" if parent_type.is_some_and(server_tool_input) => true,
         "delta" if parent_type.is_some_and(sealed_delta) => true,

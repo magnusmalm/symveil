@@ -107,6 +107,12 @@ struct ProxyArgs {
     /// Anthropic origin, without a trailing /v1.
     #[arg(long)]
     anthropic_base: Option<String>,
+    /// Generative Language origin, without a trailing /v1beta.
+    #[arg(long)]
+    gemini_base: Option<String>,
+    /// Gemini Code Assist origin, without a trailing /v1internal.
+    #[arg(long)]
+    gemini_code_assist_base: Option<String>,
     /// Print the check summary and exit. Does not listen.
     #[arg(long)]
     check: bool,
@@ -449,6 +455,8 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
             port: args.port,
             openai_base: args.openai_base.clone(),
             anthropic_base: args.anthropic_base.clone(),
+            gemini_base: args.gemini_base.clone(),
+            gemini_code_assist_base: args.gemini_code_assist_base.clone(),
             timings: false,
             keywords: args.keywords.clone(),
             keywords_ignore_case: args.keywords_ignore_case,
@@ -495,6 +503,12 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     if let Some(base) = args.anthropic_base {
         cfg.proxy.anthropic_base = base;
     }
+    if let Some(base) = args.gemini_base {
+        cfg.proxy.gemini_base = base;
+    }
+    if let Some(base) = args.gemini_code_assist_base {
+        cfg.proxy.gemini_code_assist_base = base;
+    }
 
     let vault_path = resolve_state_path(&root, &cfg.proxy.vault);
     let audit_path = resolve_state_path(&root, &cfg.proxy.audit_log);
@@ -520,6 +534,8 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
         audit,
         cfg.proxy.timeout_secs,
     )?;
+    state.gemini_base = cfg.proxy.gemini_base.clone();
+    state.gemini_code_assist_base = cfg.proxy.gemini_code_assist_base.clone();
     state.learned_off = cfg.redact.learned.is_off();
 
     let addr: SocketAddr = format!("{}:{}", cfg.proxy.listen, cfg.proxy.port)
@@ -532,6 +548,14 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     eprintln!("symveil listening on http://{bound}");
     eprintln!("  openai      {}", cfg.proxy.openai_base);
     eprintln!("  anthropic   {}", cfg.proxy.anthropic_base);
+    eprintln!("  gemini      {}", cfg.proxy.gemini_base);
+    eprintln!("  code assist {}", cfg.proxy.gemini_code_assist_base);
+    eprintln!(
+        "  gemini cli  GOOGLE_GEMINI_BASE_URL=http://{bound} (API key and agy; no /v1beta suffix)"
+    );
+    eprintln!(
+        "  gemini cli  CODE_ASSIST_ENDPOINT=http://{bound} (Gemini CLI login; no /v1internal suffix)"
+    );
     #[cfg(feature = "identifiers")]
     if cfg.redact.pii.enabled() {
         eprintln!("  masking     secrets, identifiers, and personal data");
@@ -574,6 +598,8 @@ fn cmd_check(args: CheckArgs) -> Result<i32> {
         port: None,
         openai_base: None,
         anthropic_base: None,
+        gemini_base: None,
+        gemini_code_assist_base: None,
         timings: args.timings,
         keywords: args.keywords,
         keywords_ignore_case: args.keywords_ignore_case,

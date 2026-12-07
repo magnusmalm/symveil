@@ -131,8 +131,21 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 | --- | --- |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | `https://api.anthropic.com` |
 | `POST /v1/chat/completions`, `POST /v1/responses`, other `/v1/*` | `https://api.openai.com` |
+| `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, and the same methods under `/v1/models/{model}:` | `https://generativelanguage.googleapis.com` |
+| `POST /v1internal:generateContent`, `:streamGenerateContent`, `:countTokens`, `loadCodeAssist`, `onboardUser` | `https://cloudcode-pa.googleapis.com` |
 
-Override the upstream origin with `--openai-base` or `--anthropic-base` (no trailing `/v1`). `GET /health` returns `{"status":"ok"}`.
+Override the upstream origin with `--openai-base`, `--anthropic-base`, `--gemini-base`, or `--gemini-code-assist-base`. None of those values includes `/v1`, `/v1beta`, or `/v1internal`. `GET /health` returns `{"status":"ok"}`.
+
+Gemini CLI and agy append the path themselves. Point either client at the proxy origin, with no version suffix:
+
+```bash
+# API key mode, including agy (`~/.gemini/antigravity-cli/settings.json` has `"modelProvider": "gemini"`)
+export GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8787
+# Login with Google. Gemini CLI calls ${CODE_ASSIST_ENDPOINT}/v1internal:streamGenerateContent
+export CODE_ASSIST_ENDPOINT=http://127.0.0.1:8787
+```
+
+`x-goog-api-key`, `Authorization`, and a `key` query parameter are forwarded as opaque bytes and are not logged. `thoughtSignature` is copied byte-identical and is not redacted. A field the Gemini walk does not recognise refuses the request before it is forwarded. `streamGenerateContent` is restored as SSE (`alt=sse`) and as a JSON array, including a placeholder split across chunks. `scripts/symveil-up` prints these two variable names and the proxy origin while the proxy is up. The proxy does not sandbox the model. It masks configured terms in the request that leaves this machine.
 
 ## Upstream TLS
 

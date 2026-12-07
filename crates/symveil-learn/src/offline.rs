@@ -31,7 +31,13 @@ const ENDPOINT_VARS: &[&str] = &[
 
 /// Config fields learn does not load. Present so a later edit that threads
 /// them into this command has to go through this function, which always fails.
-const UNREAD_PROXY_FIELDS: &[&str] = &["openai_base", "anthropic_base", "listen"];
+const UNREAD_PROXY_FIELDS: &[&str] = &[
+    "openai_base",
+    "anthropic_base",
+    "gemini_base",
+    "gemini_code_assist_base",
+    "listen",
+];
 
 pub fn assert_offline() -> Result<()> {
     debug_assert!(UNREAD_PROXY_FIELDS.contains(&"openai_base"));

@@ -231,6 +231,8 @@ NO_COLOR=1 RUST_LOG=symveil=info,symveil_core=info \
     --keywords "$keywords" \
     --anthropic-base https://api.anthropic.com \
     --openai-base https://api.openai.com \
+    --gemini-base https://generativelanguage.googleapis.com \
+    --gemini-code-assist-base https://cloudcode-pa.googleapis.com \
     >>"$log" 2>&1 &
 proxy_pid=$!
 printf '%s\n' "$proxy_pid" > "$state/proxy.pid"
@@ -256,6 +258,8 @@ if [ "$ready" -ne 1 ]; then
 fi
 
 proxy_started=1
+printf '%s\n' "symveil-up: gemini GOOGLE_GEMINI_BASE_URL=${origin} (Gemini CLI API-key mode and agy; no /v1beta suffix)"
+printf '%s\n' "symveil-up: gemini CODE_ASSIST_ENDPOINT=${origin} (Gemini CLI login; no /v1internal suffix)"
 export SYMVEIL_HOST=127.0.0.1
 export SYMVEIL_PORT="$port"
 unset SYMVEIL_PROXY || true
