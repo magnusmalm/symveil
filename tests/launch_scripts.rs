@@ -149,7 +149,7 @@ fn assert_no_token(captured: &Captured) {
 fn install_fakes(dir: &Path) {
     write_exe(
         &dir.join("claude"),
-        "#!/bin/sh\nset -eu\nout=${CAPTURE:?}\nmkdir -p \"${out}\"\nprintf '%s\\n' \"$@\" > \"${out}/args\"\nprintf '%s\\n' \"${ANTHROPIC_BASE_URL:-}\" > \"${out}/anthropic_base\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}\" > \"${out}/traffic\"\nprintf '%s\\n' \"${ENABLE_CLAUDEAI_MCP_SERVERS:-}\" > \"${out}/mcp\"\nprintf '%s\\n' \"${DISABLE_TELEMETRY:-}\" > \"${out}/telemetry\"\nprintf '%s\\n' \"${DISABLE_ERROR_REPORTING:-}\" > \"${out}/errors\"\nprintf '%s\\n' \"${DISABLE_AUTOUPDATER:-}\" > \"${out}/updater\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL:-}\" > \"${out}/marketplace\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_ARTIFACT:-}\" > \"${out}/artifact\"\nif [ -n \"${ANTHROPIC_API_KEY+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/api_key\"\nif [ -n \"${ANTHROPIC_AUTH_TOKEN+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/auth_token\"\nif [ -n \"${CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/discovery\"\nif [ -n \"${CLAUDE_CODE_AUTO_MODE_SERVER+x}\" ]; then printf '%s\\n' \"${CLAUDE_CODE_AUTO_MODE_SERVER}\"; else printf '%s\\n' unset; fi > \"${out}/auto_mode\"\n",
+        "#!/bin/sh\nset -eu\nout=${CAPTURE:?}\nmkdir -p \"${out}\"\nprintf '%s\\n' \"$@\" > \"${out}/args\"\nprintf '%s\\n' \"${ANTHROPIC_BASE_URL:-}\" > \"${out}/anthropic_base\"\nprintf '%s\\n' \"${ANTHROPIC_CUSTOM_HEADERS:-}\" > \"${out}/custom_headers\"\nprintf '%s\\n' \"${GEMINI_CLI_CUSTOM_HEADERS:-}\" > \"${out}/gemini_headers\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}\" > \"${out}/traffic\"\nprintf '%s\\n' \"${ENABLE_CLAUDEAI_MCP_SERVERS:-}\" > \"${out}/mcp\"\nprintf '%s\\n' \"${DISABLE_TELEMETRY:-}\" > \"${out}/telemetry\"\nprintf '%s\\n' \"${DISABLE_ERROR_REPORTING:-}\" > \"${out}/errors\"\nprintf '%s\\n' \"${DISABLE_AUTOUPDATER:-}\" > \"${out}/updater\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL:-}\" > \"${out}/marketplace\"\nprintf '%s\\n' \"${CLAUDE_CODE_DISABLE_ARTIFACT:-}\" > \"${out}/artifact\"\nif [ -n \"${ANTHROPIC_API_KEY+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/api_key\"\nif [ -n \"${ANTHROPIC_AUTH_TOKEN+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/auth_token\"\nif [ -n \"${CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY+x}\" ]; then printf '%s\\n' set; else printf '%s\\n' unset; fi > \"${out}/discovery\"\nif [ -n \"${CLAUDE_CODE_AUTO_MODE_SERVER+x}\" ]; then printf '%s\\n' \"${CLAUDE_CODE_AUTO_MODE_SERVER}\"; else printf '%s\\n' unset; fi > \"${out}/auto_mode\"\n",
     );
     write_exe(
         &dir.join("grok"),
@@ -459,6 +459,61 @@ fn grok_script_disables_compression_and_uses_symveil_proxy() {
 }
 
 #[test]
+fn launch_scripts_pass_the_token_and_do_not_print_it() {
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let state = temp_dir("launch-token-state").canonicalize().unwrap();
+    std::fs::write(state.join("launch.token"), format!("{token}\n")).unwrap();
+    let body = format!(r#"{{"status":"ok","pid":1,"state":"{}"}}"#, state.display());
+    let body: &'static str = Box::leak(body.into_boxed_str());
+    let health = spawn_health(body);
+    let origin = format!("http://127.0.0.1:{}", health.port);
+    let state_s = state.to_str().unwrap();
+
+    let claude_dir = temp_dir("launch-token-claude");
+    install_fakes(&claude_dir);
+    let captured = run_script(
+        "symveil-claude",
+        &["--version"],
+        &[("SYMVEIL_PROXY", &origin), ("SYMVEIL_STATE", state_s)],
+        &claude_dir,
+    );
+    assert_eq!(captured.status, 0, "{}", captured.stderr);
+    assert!(!captured.stdout.contains(token), "{}", captured.stdout);
+    assert!(!captured.stderr.contains(token), "{}", captured.stderr);
+    assert_eq!(
+        std::fs::read_to_string(claude_dir.join("custom_headers")).unwrap(),
+        format!("x-symveil-launch: {token}\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(claude_dir.join("gemini_headers")).unwrap(),
+        format!("x-symveil-launch: {token}\n")
+    );
+
+    let grok_dir = temp_dir("launch-token-grok");
+    install_fakes(&grok_dir);
+    let captured = run_script(
+        "symveil-grok",
+        &["-p", "Explain this repo."],
+        &[("SYMVEIL_PROXY", &origin), ("SYMVEIL_STATE", state_s)],
+        &grok_dir,
+    );
+    assert_eq!(captured.status, 0, "{}", captured.stderr);
+    assert!(!captured.stdout.contains(token), "{}", captured.stdout);
+    assert!(!captured.stderr.contains(token), "{}", captured.stderr);
+    assert_eq!(
+        std::fs::read_to_string(grok_dir.join("chat_base")).unwrap(),
+        format!("{origin}/t/{token}/v1\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(grok_dir.join("models_url")).unwrap(),
+        format!("{origin}/t/{token}/v1/models\n")
+    );
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&claude_dir);
+    let _ = std::fs::remove_dir_all(&grok_dir);
+}
+
+#[test]
 fn scripts_refuse_to_start_when_the_proxy_is_down() {
     let dir = temp_dir("launch-down");
     install_fakes(&dir);
@@ -718,10 +773,16 @@ fn proxy_log_line_matches_the_smoke_grep() {
         .spawn()
         .unwrap();
     let origin = wait_listen(&err_path);
+    let launch = std::fs::read_to_string(state.join("launch.token")).unwrap();
+    let launch = launch.trim().to_string();
     for path in ["/v1/responses", "/v1/chat/completions", "/v1/messages"] {
-        http_post(&origin, path, "{\"input\":[]}");
+        http_post(&origin, path, "{\"input\":[]}", &launch);
     }
     let stdout = wait_log(&out_path, "path=/v1/messages");
+    assert!(
+        !stdout.contains(&launch),
+        "proxy log contains the launch token"
+    );
     assert!(
         !stdout.contains('\u{1b}'),
         "proxy log is colored, so the smoke grep cannot see it:\n{stdout}"
@@ -813,10 +874,12 @@ fn proxy_writes_vault_and_audit_under_symveil_state() {
         }
         thread::sleep(Duration::from_millis(20));
     }
+    let launch = std::fs::read_to_string(state.join("launch.token")).unwrap();
     http_post(
         &origin,
         "/v1/chat/completions",
         r#"{"model":"gpt-test","messages":[{"role":"user","content":"token AKIAIOSFODNN7EXAMPLE"}]}"#,
+        launch.trim(),
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && !vault.is_file() {
@@ -965,11 +1028,11 @@ fn wait_listen(log: &Path) -> String {
     );
 }
 
-fn http_post(origin: &str, path: &str, body: &str) {
+fn http_post(origin: &str, path: &str, body: &str, launch: &str) {
     let addr = origin.trim_start_matches("http://");
     let mut conn = TcpStream::connect(addr).unwrap();
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nx-symveil-launch: {launch}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     conn.write_all(req.as_bytes()).unwrap();
@@ -1495,6 +1558,7 @@ curl -sS -o /dev/null --max-time 5 -X POST "$base/v1/messages" \
   -H "anthropic-version: 2023-06-01" \
   -H "anthropic-beta: oauth-synthetic" \
   -H "Content-Type: application/json" \
+  -H "${{ANTHROPIC_CUSTOM_HEADERS:?}}" \
   --data '{{"model":"claude-test","max_tokens":16,"thinking":{{"type":"adaptive"}},"messages":[{{"role":"user","content":"AKIAIOSFODNN7EXAMPLE ghp_cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1cD1"}}],"tools":[{{"name":"Bash","description":"run Bash","input_schema":{{"type":"object","properties":{{"command":{{"type":"string"}}}},"required":["command"]}}}}],"tool_choice":{{"type":"tool","name":"Bash"}}}}'
 printf '%s\n' ok
 "#,
@@ -1907,6 +1971,10 @@ fn up_starts_the_proxy_and_claude_then_stops_it() {
     assert_term_hidden(&captured.stdout);
     assert_term_hidden(&captured.stderr);
     assert_term_hidden(&log);
+    let launch = std::fs::read_to_string(state.join("launch.token")).unwrap();
+    assert!(!captured.stdout.contains(launch.trim()));
+    assert!(!captured.stderr.contains(launch.trim()));
+    assert!(!log.contains(launch.trim()));
     assert!(
         state.join("audit.jsonl").is_file(),
         "audit log was not written under SYMVEIL_STATE"
@@ -1942,6 +2010,13 @@ fn up_summarizes_request_statuses_and_redactions() {
     let capture = temp_dir("up-sum-capture");
     let home = temp_dir("up-sum-home");
     std::fs::write(state.join("keywords.txt"), format!("{TERM}\n")).unwrap();
+    // The fake proxy reports this directory. The launcher refuses to start
+    // when that directory exists and has no launch token.
+    std::fs::write(
+        state.join("launch.token"),
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+    )
+    .unwrap();
     // A previous run's line is already in the log. This run must not count it.
     std::fs::write(
         state.join("proxy.log"),
@@ -2459,6 +2534,11 @@ fn keywords_are_masked_upstream_when_no_vault_exists() {
         "startup still says keywords are off:\n{startup}"
     );
     assert!(!startup.contains(TERM), "{startup}");
+    let launch = std::fs::read_to_string(state.join("launch.token")).unwrap();
+    assert!(
+        !startup.contains(launch.trim()),
+        "startup log contains the launch token"
+    );
     let payload = format!(
         r#"{{"model":"claude-test","max_tokens":8,"messages":[{{"role":"user","content":"see {TERM}"}}]}}"#
     );
@@ -2469,6 +2549,13 @@ fn keywords_are_masked_upstream_when_no_vault_exists() {
             "5",
             "-H",
             "content-type: application/json",
+            "-H",
+            &format!(
+                "x-symveil-launch: {}",
+                std::fs::read_to_string(state.join("launch.token"))
+                    .unwrap()
+                    .trim()
+            ),
             "-d",
             &payload,
             &format!("http://127.0.0.1:{port}/v1/messages"),

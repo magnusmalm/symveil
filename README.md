@@ -134,7 +134,7 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 | `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, and the same methods under `/v1/models/{model}:` | `https://generativelanguage.googleapis.com` |
 | `POST /v1internal:generateContent`, `:streamGenerateContent`, `:countTokens`, `loadCodeAssist`, `onboardUser` | `https://cloudcode-pa.googleapis.com` |
 
-Override the upstream origin with `--openai-base`, `--anthropic-base`, `--gemini-base`, or `--gemini-code-assist-base`. None of those values includes `/v1`, `/v1beta`, or `/v1internal`. `GET /health` returns `{"status":"ok","pid":<pid>,"state":"<resolved SYMVEIL_STATE>"}`. `scripts/symveil-up` starts the client only when that pid and state are the proxy it just started. A busy port, or any other listener, makes it exit non-zero and it does not start the client.
+Override the upstream origin with `--openai-base`, `--anthropic-base`, `--gemini-base`, or `--gemini-code-assist-base`. None of those values includes `/v1`, `/v1beta`, or `/v1internal`. `GET /health` returns `{"status":"ok","pid":<pid>,"state":"<resolved SYMVEIL_STATE>"}`. `scripts/symveil-up` starts the client only when that pid and state are the proxy it just started. A busy port, or any other listener, makes it exit non-zero and it does not start the client. Each proxy also writes `$SYMVEIL_STATE/launch.token` (mode `0600`) before it listens. Model routes require that token in the `x-symveil-launch` header, or as a `/t/<token>` path prefix. `/health` stays open. The token is not forwarded upstream and is not logged. A client left over from an earlier launch is refused with 403. The message names the cause and does not include the token.
 
 Gemini CLI and agy append the path themselves. Point either client at the proxy origin, with no version suffix:
 
@@ -186,7 +186,7 @@ Confirm the billing source inside Claude Code with `/status`. The Status tab sho
 
 Unified Grok 2.0.6 is not this path. Its subscription model calls do not go through the local proxy. See [Grok Build](#grok-build).
 
-`scripts/symveil-grok` is the launch path. On a non-unified grok it sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/v1`, `GROK_MODELS_LIST_URL` to `<origin>/v1/models`, and `GROK_REQUEST_COMPRESSION=0`. It does not set `XAI_API_KEY`. Extra arguments are forwarded to `grok`. Compression stays off in the client so a coding the proxy does not know is not sent. The proxy still accepts `zstd`, `gzip`, `deflate`, and `br` when a request uses them. See [Compressed bodies](#compressed-bodies).
+`scripts/symveil-grok` is the launch path. On a non-unified grok it sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/t/<launch-token>/v1`, `GROK_MODELS_LIST_URL` to that plus `/models`, and `GROK_REQUEST_COMPRESSION=0`. It does not set `XAI_API_KEY`. Extra arguments are forwarded to `grok`. Compression stays off in the client so a coding the proxy does not know is not sent. The proxy still accepts `zstd`, `gzip`, `deflate`, and `br` when a request uses them. See [Compressed bodies](#compressed-bodies).
 
 Unified grok (`grok --version` starts with `grok 2.` or contains `[unified]`) does not send subscription model calls to that URL. The script exits before starting grok unless `XAI_API_KEY` is already set. With the key set it also sets `GROK_AGENT_HOST_MODEL_ENDPOINT` to `<origin>/v1` and takes the model id from `GROK_AGENT_HOST_INITIAL_MODEL` or `GROK_DEFAULT_MODEL`. That path is API-key billing. The script does not print the key.
 
@@ -269,7 +269,7 @@ Two public builds share the commit `945b2101f8a1` and must not be treated as one
 
 The unified check was `grok --help` and an unsigned-in run of the public `2.0.6` binary against a loopback listener. It was not a signed-in call. The older snapshot was read from source. A logged-in 1.0.52 binary was not re-checked here.
 
-`responses` and `chat_completions` follow `--openai-base`. `messages` follows `--anthropic-base`. `GET /v1/models` follows `--openai-base`. Origins have no trailing `/v1`. On the non-unified build the launch script sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/v1`, and grok appends `/responses` onto that base, so the proxy sees `/v1/responses` and joins it to `https://cli-chat-proxy.grok.com`.
+`responses` and `chat_completions` follow `--openai-base`. `messages` follows `--anthropic-base`. `GET /v1/models` follows `--openai-base`. Origins have no trailing `/v1`. On the non-unified build the launch script sets `GROK_CLI_CHAT_PROXY_BASE_URL` to `<origin>/t/<launch-token>/v1`, and grok appends `/responses` onto that base. The proxy checks the token, strips `/t/<launch-token>`, sees `/v1/responses`, and joins that to `https://cli-chat-proxy.grok.com`. The token is not forwarded.
 
 ```bash
 ./target/release/symveil proxy --port 8787 \

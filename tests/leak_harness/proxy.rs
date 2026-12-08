@@ -38,6 +38,7 @@ impl EchoMode {
 pub struct Proxy {
     child: Child,
     pub url: String,
+    pub launch_token: String,
     stderr: Arc<Mutex<String>>,
 }
 
@@ -138,9 +139,19 @@ pub fn spawn_proxy(
         let _ = child.wait();
         bail!("proxy listened on {url}, expected 127.0.0.1");
     }
+    let token = std::fs::read_to_string(state.join("launch.token"))
+        .context("read launch.token")?
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("launch.token was empty");
+    }
     Ok(Proxy {
         child,
         url,
+        launch_token: token,
         stderr: log,
     })
 }
@@ -202,6 +213,7 @@ pub fn redact_stdin(
 pub async fn post_json(
     client: &reqwest::Client,
     proxy: &str,
+    launch: &str,
     path: &str,
     session: &str,
     echo: EchoMode,
@@ -210,6 +222,7 @@ pub async fn post_json(
     let response = client
         .post(format!("{proxy}{path}"))
         .header("content-type", "application/json")
+        .header("x-symveil-launch", launch)
         .header("x-leak-session", session)
         .header("x-leak-echo", echo.header())
         .body(body.to_string())

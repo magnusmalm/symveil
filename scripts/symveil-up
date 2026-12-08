@@ -397,6 +397,7 @@ printf '%s\n' "symveil-up: proxy pid ${proxy_pid} state ${state} port ${port}"
 printf '%s\n' "symveil-up: watch socket ${state}/watch.sock"
 printf '%s\n' "symveil-up: gemini GOOGLE_GEMINI_BASE_URL=${origin} (Gemini CLI API-key mode and agy; no /v1beta suffix)"
 printf '%s\n' "symveil-up: gemini CODE_ASSIST_ENDPOINT=${origin} (Gemini CLI login; no /v1internal suffix)"
+printf '%s\n' "symveil-up: gemini also needs GEMINI_CLI_CUSTOM_HEADERS set to x-symveil-launch and the contents of ${state}/launch.token. This line does not contain the token."
 printf '%s\n' "symveil-up: client traffic hint: Claude Code still opens its own connections unless you opt out. Set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC to any non-empty value (0 still disables it; unset it to allow the traffic), or set DISABLE_TELEMETRY and DISABLE_ERROR_REPORTING the same way. SymVeil does not set these. https://code.claude.com/docs/en/env-vars"
 if [ "$bypass_alarm" -eq 1 ]; then
   printf '%s\n' "symveil-up: bypass alarm is on. It is a detector, not enforcement. SymVeil does not sandbox the client."
