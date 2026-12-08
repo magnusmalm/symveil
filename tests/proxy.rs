@@ -1486,7 +1486,7 @@ async fn pii_on_masks_each_type_and_restores_the_stream() {
 }
 
 #[tokio::test]
-async fn pii_off_leaves_personal_data_unchanged() {
+async fn builtin_email_is_masked_when_other_personal_data_is_off() {
     let engine = build_engine(Vault::ephemeral(), &pii_redact(false)).unwrap();
     let (openai, openai_hits) = spawn_mock(b"data: [DONE]\n\n".to_vec(), true).await;
     let (anthropic, _) = spawn_mock(b"{}".to_vec(), false).await;
@@ -1513,15 +1513,25 @@ async fn pii_off_leaves_personal_data_unchanged() {
             .headers()
             .get("x-symveil-redactions")
             .and_then(|value| value.to_str().ok()),
-        Some("0")
+        Some("1")
     );
     let body = response.text().await.unwrap();
     assert_eq!(body, "data: [DONE]\n\n");
     let seen = openai_hits.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    assert_eq!(content_of(&seen[0].body), PII_PROMPT);
+    let forwarded = content_of(&seen[0].body);
+    assert!(!forwarded.contains("ada@example.com"), "{forwarded}");
+    assert!(forwarded.contains("+46 70 000 00 00"), "{forwarded}");
+    assert!(forwarded.contains("20990101-9993"), "{forwarded}");
+    assert!(forwarded.contains("990161-9990"), "{forwarded}");
+    assert!(forwarded.contains("user@host"), "{forwarded}");
+    assert!(
+        forwarded.contains("git@github.com:acme/widgets.git"),
+        "{forwarded}"
+    );
     let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap_or_default();
-    assert!(audit.is_empty(), "{audit}");
+    assert!(audit.contains("\"rule\":\"email\""), "{audit}");
+    assert!(!audit.contains("ada@example.com"), "{audit}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -466,11 +466,13 @@ fn pii_off_warns_and_one_detector_is_enough() {
     );
     assert_eq!(out.status.code(), Some(2), "{}", out.stdout);
     assert!(out.stdout.contains("[pii_off]"));
-    assert!(out.stdout.contains("email=off"));
+    // Email is a built-in rule, so the report never says it is off.
+    assert!(out.stdout.contains("email=on"));
+    assert!(out.stdout.contains("phone=off"));
     assert!(!out.stdout.contains("[terms_empty]"));
     assert_both_hidden(&out);
 
-    body = body.replace("email = false", "email = true");
+    body = body.replace("phone = false", "phone = true");
     write_config(&repo, &body);
     let one = run(
         &tmp.home(),
@@ -478,7 +480,7 @@ fn pii_off_warns_and_one_detector_is_enough() {
     );
     assert!(one.status.success(), "{}\n{}", one.stderr, one.stdout);
     assert!(!one.stdout.contains("[pii_off]"));
-    assert!(one.stdout.contains("email=on phone=off personnummer=off"));
+    assert!(one.stdout.contains("email=on phone=on personnummer=off"));
     assert_both_hidden(&one);
 }
 

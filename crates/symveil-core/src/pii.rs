@@ -1,9 +1,9 @@
-//! Opt-in detectors for email addresses, phone numbers, and Swedish
+//! Detectors for email addresses, phone numbers, and Swedish
 //! personnummer / samordningsnummer.
 //!
-//! Nothing here runs unless [`PiiSection`](crate::config::PiiSection) enables a
-//! rule. Person names are not detected here; list them under `[redact.names]`
-//! `people`.
+//! The engine always enables the email rule. Phone and personnummer run only
+//! when [`PiiSection`](crate::config::PiiSection) sets those flags. Person
+//! names are not detected here; list them under `[redact.names]` `people`.
 //!
 //! Lookalikes are rejected by shape:
 //! - an identity number must be a possible calendar day (day 61–91 is a
@@ -486,7 +486,10 @@ fn collect_emails(text: &str, out: &mut Vec<Candidate>) {
         }
         let start = matched.start();
         let end = matched.end();
-        if !email_edge(text, start, end) || scp_remote(text, end) {
+        if !email_edge(text, start, end)
+            || scp_remote(text, end)
+            || inside_url_userinfo(text, start)
+        {
             continue;
         }
         // Boundary::None: the edge check above already ran. Ident boundaries
@@ -512,6 +515,15 @@ fn email_edge(text: &str, start: usize, end: usize) -> bool {
             .next()
             .is_some_and(|ch| ch.is_ascii_alphabetic());
     left_ok && right_ok
+}
+
+/// `postgres://app@db.example/app` and `https://user:pass@host` put an
+/// `@` in URL userinfo. That is not a mailbox.
+fn inside_url_userinfo(text: &str, start: usize) -> bool {
+    let Some(scheme) = text[..start].rfind("://") else {
+        return false;
+    };
+    !text[scheme + 3..start].chars().any(char::is_whitespace)
 }
 
 /// `git@github.com:org/repo` is an ssh remote. `user@example.com:8080` is not:
@@ -803,6 +815,11 @@ mod tests {
             "git@github.com:acme/widgets.git",
             "ssh://user@host",
             "user@127.0.0.1",
+            // Package scopes and decorators are not mailboxes.
+            "import @scope/pkg",
+            "@Component class Widget {}",
+            "postgres://app@db.example/app",
+            "https://user:pass@db.example/app",
         ] {
             assert_rules(keeper, &[]);
         }
@@ -812,11 +829,17 @@ mod tests {
 
     #[test]
     fn flags_are_independent_and_off_by_default() {
+        // Email is a built-in rule, so the default engine masks it.
+        // Phone and personnummer stay off until their flags are set.
         let sample = "ada@example.com +46 70 000 00 00 20990101-9993";
         let mut off = engine(PiiSection::default());
         let (out, hits) = off.redact_str(sample).unwrap();
-        assert!(hits.is_empty());
-        assert_eq!(out, sample);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule.as_deref(), Some("email"));
+        assert!(!out.contains("ada@example.com"));
+        assert!(out.contains("+46 70 000 00 00"));
+        assert!(out.contains("20990101-9993"));
+        assert_eq!(off.restore_str(&out), sample);
 
         let mut email_only = engine(PiiSection {
             email: true,
@@ -834,9 +857,12 @@ mod tests {
             ..PiiSection::default()
         });
         let (out, hits) = phone_only.redact_str(sample).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].rule.as_deref(), Some("phone-e164"));
-        assert!(out.contains("ada@example.com"));
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|hit| hit.rule.as_deref() == Some("email")));
+        assert!(hits
+            .iter()
+            .any(|hit| hit.rule.as_deref() == Some("phone-e164")));
+        assert!(!out.contains("ada@example.com"));
         assert!(out.contains("20990101-9993"));
         assert!(!out.contains("+46 70 000 00 00"));
 
@@ -845,10 +871,19 @@ mod tests {
             ..PiiSection::default()
         });
         let (out, hits) = id_only.redact_str(sample).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].rule.as_deref(), Some("personnummer"));
-        assert_eq!(hits[0].category, Category::Pii);
-        assert!(out.contains("ada@example.com"));
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|hit| hit.rule.as_deref() == Some("email")));
+        assert!(hits
+            .iter()
+            .any(|hit| hit.rule.as_deref() == Some("personnummer")));
+        assert_eq!(
+            hits.iter()
+                .find(|hit| hit.rule.as_deref() == Some("personnummer"))
+                .unwrap()
+                .category,
+            Category::Pii
+        );
+        assert!(!out.contains("ada@example.com"));
         assert!(out.contains("+46 70 000 00 00"));
     }
 

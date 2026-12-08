@@ -561,7 +561,8 @@ pub fn inspect(request: &Request) -> Result<Report> {
         audit_log,
         audit_buffered: cfg.proxy.audit_buffered,
         binary_mode: cfg.binary.mode.to_string(),
-        pii_email: cfg.redact.pii.email,
+        // The engine masks email addresses even when the config flag is false.
+        pii_email: true,
         pii_phone: cfg.redact.pii.phone,
         pii_personnummer: cfg.redact.pii.personnummer,
         internal_domains: cfg.redact.internal_domains.clone(),
@@ -800,10 +801,11 @@ fn collect_warnings(facts: Facts<'_>) -> Vec<Warning> {
                 .to_string(),
         });
     }
-    if !cfg.redact.pii.enabled() {
+    if !cfg.redact.pii.phone && !cfg.redact.pii.personnummer {
         warnings.push(Warning {
             code: CODE_PII_OFF.to_string(),
-            message: "personal data detectors are off (email, phone, personnummer)".to_string(),
+            message: "phone and personnummer detectors are off; email addresses are always masked"
+                .to_string(),
         });
     }
     if cfg.redact.drop_poisoned_thinking {
@@ -1540,8 +1542,7 @@ fn pii_text(report: &Report) -> String {
 
 fn pii_line(pii: &PiiSection) -> String {
     format!(
-        "email={} phone={} personnummer={}",
-        on(pii.email),
+        "email=on phone={} personnummer={}",
         on(pii.phone),
         on(pii.personnummer)
     )

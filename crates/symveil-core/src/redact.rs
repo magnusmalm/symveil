@@ -498,8 +498,8 @@ impl Engine {
     }
 
     /// `extra` plugins run after the built-in maskers. Built-ins are always
-    /// installed, including when `extra` is empty. The personal-data masker is
-    /// installed only when a `[redact.pii]` flag is set.
+    /// installed, including when `extra` is empty. The email rule is one of
+    /// those built-ins. Phone and personnummer stay behind `[redact.pii]`.
     pub fn with_maskers(
         vault: Vault,
         redact: &RedactSection,
@@ -520,9 +520,11 @@ impl Engine {
         if let Some(paths) = PathMasker::from_config(redact)? {
             maskers.push(Box::new(paths));
         }
-        if redact.pii.enabled() {
-            maskers.push(Box::new(PiiMasker::compile(&redact.pii)));
-        }
+        // Email is part of the built-in set. Phone and personnummer stay
+        // opt-in. A config flag cannot turn the email rule off.
+        let mut pii = redact.pii.clone();
+        pii.email = true;
+        maskers.push(Box::new(PiiMasker::compile(&pii)));
         if redact.names.enabled() {
             maskers.push(Box::new(NameMasker::compile(&redact.names)?));
         }

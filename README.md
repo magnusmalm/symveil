@@ -52,7 +52,7 @@ An allow entry does not exempt a secret or a personal-data match.
 
 ## Optional personal data
 
-Emails, phone numbers, and Swedish identity numbers are off unless you opt in. Person names are masked only when listed under `[redact.names]` `people`. There is no built-in list of people.
+Email addresses are masked on every request. Phone numbers and Swedish identity numbers stay off unless you opt in. Person names are masked only when listed under `[redact.names]` `people`. There is no built-in list of people.
 
 ```toml
 [redact.pii]
@@ -61,7 +61,7 @@ phone = true
 personnummer = true
 ```
 
-Each flag defaults to `false`. Leave the section out and those values are sent through unchanged.
+`phone` and `personnummer` default to `false`. `email = false` does not turn the email rule off.
 
 `email` matches an address with a dotted domain, such as `ada@example.com`. `user@host` and `user@localhost` stay, because there is no dot. `git@github.com:org/repo.git` stays too: a colon followed by a path is an ssh/scp remote. `git@github.com` with no colon is masked, and so is `user@box.local`, because those shapes are also mailboxes. `user@10.1.2.3` is not an email; a public address there is still masked by the IP rule.
 
@@ -405,7 +405,7 @@ The official OpenAI and Anthropic Python SDKs, and the Anthropic TypeScript SDK,
 
 `warn` leaves the match in the upstream body. The proxy logs `forwarded a match unchanged` with the rule, category, and length. The audit line uses `"action":"warn"` and, for a secret or a personal-data value, omits both the value and a placeholder. Addresses and hostnames are still stored, as they were for redaction. `redact` still writes the placeholder and restores it on the way back.
 
-Personal data stays off until `[redact.pii]` sets `email`, `phone`, or `personnummer`. See [Optional personal data](#optional-personal-data).
+Email addresses are always masked. Phone numbers and Swedish identity numbers stay off until `[redact.pii]` sets `phone` or `personnummer`. See [Optional personal data](#optional-personal-data).
 
 The vault and the audit log are not written into the project. `SYMVEIL_STATE` is the directory for them. The default names `.symveil/vault.json` and `.symveil/audit.jsonl` become `$SYMVEIL_STATE/vault.json` and `$SYMVEIL_STATE/audit.jsonl`. An absolute `vault` or `audit_log` path is used as written. With `SYMVEIL_STATE` unset, a relative path is still joined to `--repo`, and `symveil proxy` then refuses to start if that file is inside the project. The same check refuses a path inside the working directory when that directory is the project. A working directory that only contains the project is not itself forbidden, so a state directory under `$HOME` still works when `--repo` points at a subdirectory. The error names the path and does not create the file. `scripts/symveil-up` also refuses when the state directory is inside the working directory. `symveil check` reports the path it would use and does not create the files.
 
@@ -519,7 +519,7 @@ A learned literal is wrapped in `\b` only on a side that is a word boundary in t
 
 The default output is `$XDG_CONFIG_HOME/symveil/learned.toml`, or `~/.config/symveil/learned.toml`. `--out` chooses another path, which must not be inside the scanned tree. The file is mode `0600`. It holds the strings you marked, including secrets, because the proxy has to match them and a later run has to know what you decided. Do not commit it.
 
-On startup the proxy merges that file when `[redact] learned` points at it, or `SYMVEIL_LEARNED` is set, or the default path exists. Names and people append to `[redact.names]`. Secret and symbol rows append to `[[redact.secrets]]`. Keep rows append to `redact.allow`. Allow entries are exact. A builtin secret is still masked if you kept it: allow does not exempt secrets. An email is still masked when `[redact.pii] email` is on. A missing default file is not an error. A path you set that is missing is an error. A request with more than 500 redactions, or more than 5% of its tokens once the body is long enough that one secret is not the whole request, is logged as a warning. The line names the path and the counts, and points at `symveil check`. It does not include the redacted text. With learned rules off, only the 5% test is used, and the line counts keyword hits, vault entries, and other detector hits instead of mentioning learned symbols.
+On startup the proxy merges that file when `[redact] learned` points at it, or `SYMVEIL_LEARNED` is set, or the default path exists. Names and people append to `[redact.names]`. Secret and symbol rows append to `[[redact.secrets]]`. Keep rows append to `redact.allow`. Allow entries are exact. A builtin secret is still masked if you kept it: allow does not exempt secrets. An email address is still masked. The email rule does not depend on `[redact.pii]`. A missing default file is not an error. A path you set that is missing is an error. A request with more than 500 redactions, or more than 5% of its tokens once the body is long enough that one secret is not the whole request, is logged as a warning. The line names the path and the counts, and points at `symveil check`. It does not include the redacted text. With learned rules off, only the 5% test is used, and the line counts keyword hits, vault entries, and other detector hits instead of mentioning learned symbols.
 
 This is a mechanical pass over tokens, string literals, the builtin secret detectors (including base64), high-entropy tokens, addresses, hosts, and repeated capitalised words in comments. Common keywords are dropped. It will miss names you did not type and secrets that do not look like the builtin shapes. It will also flag words that are not sensitive. A clean report does not mean a later request is safe to send. The proxy only sees clients that use it. Learn does not sandbox anything.
 

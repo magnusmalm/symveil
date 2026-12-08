@@ -317,7 +317,8 @@ pub struct SecretRule {
     pub action: Option<Action>,
 }
 
-/// Opt-in personal-data rules. Every flag defaults to off.
+/// Personal-data rules. `email` is always applied by the engine. `phone` and
+/// `personnummer` default to off.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PiiSection {
