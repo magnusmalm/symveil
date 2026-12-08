@@ -135,10 +135,15 @@ struct ProxyArgs {
     /// Do not load a learned file.
     #[arg(long)]
     no_learned: bool,
-    /// Warn when claude, gemini, or agy connects to a TCP port other than
-    /// this proxy. Detector only. SymVeil does not sandbox the client.
+    /// Warn when the launched client connects to a TCP port other than this
+    /// proxy. Detector only. SymVeil does not sandbox the client.
     #[arg(long)]
     bypass_alarm: bool,
+    /// Pid of the client this launch started. The detector watches that
+    /// process and its children. Other clients on the machine are ignored.
+    /// Loopback addresses are not reported.
+    #[arg(long)]
+    client_root: Option<u32>,
 }
 
 #[derive(clap::Args)]
@@ -631,10 +636,16 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     if args.bypass_alarm {
         let port = bound.port();
         let hub = state.watch.clone();
-        tokio::spawn(symveil::bypass::run(port, hub));
-        eprintln!(
-            "  bypass      detector for claude, gemini, and agy. It does not block connections. SymVeil does not sandbox the client."
-        );
+        let root = args.client_root;
+        tokio::spawn(symveil::bypass::run(port, root, hub));
+        match root {
+            Some(pid) => eprintln!(
+                "  bypass      detector for client pid {pid} and its children. Loopback is ignored. It does not block connections. SymVeil does not sandbox the client."
+            ),
+            None => eprintln!(
+                "  bypass      idle. Pass --client-root PID to watch the client this launch started. It does not block connections. SymVeil does not sandbox the client."
+            ),
+        }
     }
     eprintln!("  audit       {}", audit_path.display());
     let config_path = check::resolved_config_path(&root, args.config.as_deref());

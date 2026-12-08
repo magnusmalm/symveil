@@ -1,9 +1,10 @@
 //! Detector for TCP connections from a client process tree.
 //!
 //! Reads `/proc/<pid>/fd` and `/proc/<pid>/net/tcp` for the current user.
-//! A connection whose remote port is not the proxy port is reported. This
-//! does not close the socket, change routing, or stop the process.
-//! SymVeil does not sandbox the client.
+//! A connection whose remote port is not the proxy port, and whose remote
+//! address is not loopback, is reported. The scan is the process tree of
+//! the client this launch started. This does not close the socket, change
+//! routing, or stop the process. SymVeil does not sandbox the client.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -39,8 +40,49 @@ pub fn is_client_name(name: &str) -> bool {
 }
 
 /// An open or opening TCP connection to a port other than the proxy.
+/// Loopback is the proxy, a local helper, or another process on this
+/// machine. It is not a bypass.
 pub fn is_bypass(proxy_port: u16, conn: &TcpConn) -> bool {
-    conn.port != 0 && conn.port != proxy_port && ACTIVE.contains(&conn.state)
+    conn.port != 0
+        && conn.port != proxy_port
+        && ACTIVE.contains(&conn.state)
+        && !is_loopback(&conn.remote)
+}
+
+/// `127.0.0.0/8`, `::1`, and IPv4-mapped loopback.
+pub fn is_loopback(remote: &str) -> bool {
+    let Some((addr, _)) = remote.rsplit_once(':') else {
+        return false;
+    };
+    if addr == "::1" || addr == "0:0:0:0:0:0:0:1" {
+        return true;
+    }
+    if let Some(mapped) = addr.strip_prefix("::ffff:") {
+        return ipv4_loopback(mapped);
+    }
+    if let Some(rest) = addr.strip_prefix("0:0:0:0:0:ffff:") {
+        return mapped_v6_loopback(rest);
+    }
+    ipv4_loopback(addr)
+}
+
+fn ipv4_loopback(addr: &str) -> bool {
+    let parts: Vec<&str> = addr.split('.').collect();
+    parts.len() == 4 && parts[0] == "127" && parts.iter().all(|part| !part.is_empty())
+}
+
+fn mapped_v6_loopback(rest: &str) -> bool {
+    let mut words = rest.split(':');
+    let (Some(high), Some(_low)) = (words.next(), words.next()) else {
+        return false;
+    };
+    if words.next().is_some() {
+        return false;
+    }
+    let Ok(high) = u16::from_str_radix(high, 16) else {
+        return false;
+    };
+    (high >> 8) == 0x7f
 }
 
 pub fn alarm_line(alarm: &Alarm) -> String {
@@ -77,10 +119,10 @@ pub fn connections(pid: u32) -> Vec<TcpConn> {
 /// Poll once a second. Each new remote is printed on stderr and, when a
 /// watcher is connected, queued for `symveil watch`. A full queue drops the
 /// watch copy. The stderr line is not dropped.
-pub async fn run(proxy_port: u16, watch: Option<Arc<WatchHub>>) {
+pub async fn run(proxy_port: u16, client_root: Option<u32>, watch: Option<Arc<WatchHub>>) {
     let mut seen: HashSet<(u32, String)> = HashSet::new();
     loop {
-        let found = tokio::task::spawn_blocking(move || scan(proxy_port))
+        let found = tokio::task::spawn_blocking(move || scan(proxy_port, client_root))
             .await
             .unwrap_or_default();
         let mut live = HashSet::new();
@@ -99,33 +141,71 @@ pub async fn run(proxy_port: u16, watch: Option<Arc<WatchHub>>) {
     }
 }
 
-/// Client trees (`claude`, `gemini`, `agy` and their children) with a TCP
-/// connection to a port other than `proxy_port`.
-pub fn scan(proxy_port: u16) -> Vec<Alarm> {
+/// TCP connections from the process tree of `client_root` to a port other
+/// than `proxy_port`. `None` reports nothing: there is no session to scope
+/// to, and other clients on the machine are not this launch.
+pub fn scan(proxy_port: u16, client_root: Option<u32>) -> Vec<Alarm> {
+    let Some(root) = client_root else {
+        return Vec::new();
+    };
     let procs = read_procs();
     if procs.is_empty() {
         return Vec::new();
     }
     let mut alarms = Vec::new();
-    for proc in &procs {
-        let Some(client) = client_label(proc) else {
-            continue;
-        };
-        let mut tree = Vec::new();
-        collect_tree(proc.pid, &procs, &mut tree);
-        for pid in tree {
-            for conn in connections(pid) {
-                if is_bypass(proxy_port, &conn) {
-                    alarms.push(Alarm {
-                        client: client.to_string(),
-                        pid,
-                        remote: conn.remote,
-                    });
-                }
+    for (pid, client) in scoped_clients(root, &procs) {
+        for conn in connections(pid) {
+            if is_bypass(proxy_port, &conn) {
+                alarms.push(Alarm {
+                    client: client.to_string(),
+                    pid,
+                    remote: conn.remote,
+                });
             }
         }
     }
     alarms
+}
+
+/// Pids in `root`'s tree that are `claude`, `gemini`, or `agy`, or a
+/// descendant of one of those. The label is the nearest client name.
+fn scoped_clients(root: u32, procs: &[Proc]) -> Vec<(u32, &'static str)> {
+    if !procs.iter().any(|proc| proc.pid == root) {
+        return Vec::new();
+    }
+    let mut tree = Vec::new();
+    collect_tree(root, procs, &mut tree);
+    let mut out = Vec::new();
+    for pid in tree {
+        let Some(proc) = procs.iter().find(|proc| proc.pid == pid) else {
+            continue;
+        };
+        if let Some(label) = client_label(proc) {
+            out.push((pid, label));
+            continue;
+        }
+        if let Some(label) = ancestor_client(pid, root, procs) {
+            out.push((pid, label));
+        }
+    }
+    out
+}
+
+fn ancestor_client(pid: u32, root: u32, procs: &[Proc]) -> Option<&'static str> {
+    let mut current = pid;
+    for _ in 0..procs.len() {
+        let proc = procs.iter().find(|proc| proc.pid == current)?;
+        if current != pid {
+            if let Some(label) = client_label(proc) {
+                return Some(label);
+            }
+        }
+        if current == root {
+            return None;
+        }
+        current = proc.ppid;
+    }
+    None
 }
 
 struct Proc {
@@ -336,6 +416,51 @@ mod tests {
         assert!(line.contains("10.1.2.3:443"), "{line}");
         assert!(line.contains("detector"), "{line}");
         assert!(line.contains("does not sandbox"), "{line}");
+        assert!(is_loopback("127.0.0.1:60034"));
+        assert!(is_loopback("127.0.0.1:1"));
+        assert!(is_loopback("0:0:0:0:0:0:0:1:443"));
+        assert!(is_loopback("::1:443"));
+        assert!(is_loopback("0:0:0:0:0:ffff:7f00:1:60034"));
+        assert!(is_loopback("::ffff:127.0.0.1:60034"));
+        assert!(!is_loopback("10.1.2.3:443"));
+        assert!(!is_loopback("8.8.8.8:53"));
+        let local = parse_tcp_line(
+            "  0: 0100007F:1F90 0100007F:EA60 01 00000000:00000000 00:00000000 00000000 1000 0 999 1 00000000 100 0 0 10 0",
+            false,
+        )
+        .unwrap();
+        assert_eq!(local.remote, "127.0.0.1:60000");
+        assert!(!is_bypass(8787, &local));
+    }
+
+    #[test]
+    fn scan_stays_inside_the_launched_client_tree() {
+        let procs = vec![
+            proc(10, 1, "bash"),
+            proc(11, 10, "claude"),
+            proc(12, 11, "node"),
+            proc(20, 1, "claude"),
+            proc(21, 20, "node"),
+            proc(30, 1, "agy"),
+        ];
+        assert_eq!(
+            scoped_clients(10, &procs),
+            vec![(11, "claude"), (12, "claude")]
+        );
+        assert!(scoped_clients(20, &procs).iter().any(|(pid, _)| *pid == 20));
+        assert!(scoped_clients(20, &procs).iter().any(|(pid, _)| *pid == 21));
+        assert!(!scoped_clients(20, &procs).iter().any(|(pid, _)| *pid == 11));
+        assert!(scoped_clients(99, &procs).is_empty());
+        assert_eq!(scoped_clients(30, &procs), vec![(30, "agy")]);
+    }
+
+    fn proc(pid: u32, ppid: u32, name: &str) -> Proc {
+        Proc {
+            pid,
+            ppid,
+            comm: name.to_string(),
+            argv0: name.to_string(),
+        }
     }
 
     #[test]
@@ -357,9 +482,11 @@ mod tests {
         }
         let conn = matched.unwrap_or_else(|| panic!("detector missed 127.0.0.1:{port}"));
         assert!(conn.remote.starts_with("127.0.0.1:"), "{}", conn.remote);
+        // Loopback used to be flagged. It is the proxy or another local
+        // socket, so a non-proxy loopback port is not a bypass.
         assert!(
-            is_bypass(1, &conn),
-            "a non-proxy port must be flagged: {conn:?} proxy_candidates={port}"
+            !is_bypass(1, &conn),
+            "loopback must not be flagged: {conn:?}"
         );
         assert!(!is_bypass(port, &conn), "the proxy port is not a bypass");
         drop(stream);
