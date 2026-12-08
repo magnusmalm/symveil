@@ -152,6 +152,25 @@ die() {
   exit 1
 }
 
+# stderr can be read while "symveil listening on http://<addr>" is still
+# incomplete. Field four is then "http://". The launcher strips one trailing
+# slash and is left with "http:/", which is not an http URL, so the client
+# exits. Print the origin only when it has a loopback host and a port.
+listen_origin() {
+  candidate=$(awk '/^symveil listening on / { print $4; exit }' "$1")
+  case $candidate in
+    http://127.0.0.1:[0-9]*|http://\[::1\]:[0-9]*) ;;
+    *)
+      return 0
+      ;;
+  esac
+  port=${candidate##*:}
+  case $port in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  printf '%s\n' "$candidate"
+}
+
 # GNU timeout when it works. Otherwise kill the child after the same number of
 # seconds. Exit 124 means the deadline fired.
 run_with_timeout() {
@@ -410,7 +429,7 @@ proxy_origin=
 i=0
 while [ "$i" -lt 50 ]; do
   if [ -s "$work/proxy.err" ]; then
-    proxy_origin=$(awk '/^symveil listening on / { print $4; exit }' "$work/proxy.err")
+    proxy_origin=$(listen_origin "$work/proxy.err")
   fi
   if [ -n "$proxy_origin" ]; then
     break
