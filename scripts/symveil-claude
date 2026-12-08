@@ -112,6 +112,25 @@ unset ANTHROPIC_AUTH_TOKEN
 unset CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
 
 export ANTHROPIC_BASE_URL="${symveil_proxy}"
+# Claude Code reads Name: Value lines from this variable (v2.1.227+).
+# Gemini CLI reads the same pair as a comma-separated list. The value is
+# not printed and is not written into the session settings file.
+if [ -n "${symveil_launch_token:-}" ]; then
+  symveil_launch_line="x-symveil-launch: ${symveil_launch_token}"
+  if [ -n "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; then
+    ANTHROPIC_CUSTOM_HEADERS="${ANTHROPIC_CUSTOM_HEADERS}
+${symveil_launch_line}"
+  else
+    ANTHROPIC_CUSTOM_HEADERS=$symveil_launch_line
+  fi
+  export ANTHROPIC_CUSTOM_HEADERS
+  if [ -n "${GEMINI_CLI_CUSTOM_HEADERS:-}" ]; then
+    GEMINI_CLI_CUSTOM_HEADERS="${GEMINI_CLI_CUSTOM_HEADERS}, ${symveil_launch_line}"
+  else
+    GEMINI_CLI_CUSTOM_HEADERS=$symveil_launch_line
+  fi
+  export GEMINI_CLI_CUSTOM_HEADERS
+fi
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export DISABLE_TELEMETRY=1
 export DISABLE_ERROR_REPORTING=1

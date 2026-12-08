@@ -3,8 +3,9 @@
 # Exits without starting the client when the proxy health check fails.
 # Does not print API keys or tokens, and does not set XAI_API_KEY.
 #
-# A non-unified grok still takes GROK_CLI_CHAT_PROXY_BASE_URL as <origin>/v1
-# for session-auth chat, the default session-title model, and auxiliary calls.
+# A non-unified grok still takes GROK_CLI_CHAT_PROXY_BASE_URL as
+# <origin>/t/<launch-token>/v1 for session-auth chat, the default
+# session-title model, and auxiliary calls. The token is not printed.
 # Unified grok (version 2.x, `grok --version` contains [unified]) does not.
 # Its model calls are made by the agent-host daemon to https://api2.cursor.sh.
 # The stored login is not sent to a custom model endpoint. With XAI_API_KEY
@@ -27,8 +28,17 @@ script_dir=$(unset CDPATH; cd -- "$(dirname -- "$0")" && pwd) || exit 1
 . "${script_dir}/symveil-common.sh"
 symveil_prepare
 
-export GROK_CLI_CHAT_PROXY_BASE_URL="${symveil_proxy}/v1"
-export GROK_MODELS_LIST_URL="${symveil_proxy}/v1/models"
+# Non-unified grok appends /responses and /models onto this base. It has no
+# environment variable for an extra header on the subscription path, so the
+# token rides in the path. The proxy strips /t/<token> before upstream and
+# does not log it. A client that drops the prefix is refused.
+if [ -n "${symveil_launch_token:-}" ]; then
+  symveil_grok_base="${symveil_proxy}/t/${symveil_launch_token}/v1"
+else
+  symveil_grok_base="${symveil_proxy}/v1"
+fi
+export GROK_CLI_CHAT_PROXY_BASE_URL="$symveil_grok_base"
+export GROK_MODELS_LIST_URL="${symveil_grok_base}/models"
 export GROK_REQUEST_COMPRESSION=0
 
 grok_version=$(grok --version 2>&1 || true)
@@ -43,7 +53,7 @@ if printf '%s\n' "$grok_version" | grep -F '[unified]' >/dev/null 2>&1 \
     echo "symveil-grok: closest option is API-key billing. Set XAI_API_KEY and GROK_DEFAULT_MODEL (or GROK_AGENT_HOST_INITIAL_MODEL) and run this script again. It then sets GROK_AGENT_HOST_MODEL_ENDPOINT to the proxy. The key is not printed." >&2
     exit 1
   fi
-  export GROK_AGENT_HOST_MODEL_ENDPOINT="${symveil_proxy}/v1"
+  export GROK_AGENT_HOST_MODEL_ENDPOINT="$symveil_grok_base"
   if [ -z "${GROK_AGENT_HOST_INITIAL_MODEL:-}" ]; then
     if [ -n "${GROK_DEFAULT_MODEL:-}" ]; then
       export GROK_AGENT_HOST_INITIAL_MODEL="$GROK_DEFAULT_MODEL"

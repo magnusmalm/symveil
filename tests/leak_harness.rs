@@ -188,6 +188,7 @@ async fn measure() -> Result<Run> {
     let mut wire = Wire {
         client: &client,
         proxy: &proxy.url,
+        launch: &proxy.launch_token,
         sent: &mut sent,
         errors: &mut harness_errors,
     };
@@ -683,6 +684,7 @@ fn expect_name(expect: Expect) -> &'static str {
 struct Wire<'a> {
     client: &'a reqwest::Client,
     proxy: &'a str,
+    launch: &'a str,
     sent: &'a mut Vec<(String, String)>,
     errors: &'a mut Vec<String>,
 }
@@ -828,7 +830,7 @@ async fn post_sent(
 ) -> Option<proxy::HttpReply> {
     let bytes = body.to_string();
     wire.sent.push((name.to_string(), bytes));
-    match proxy::post_json(wire.client, wire.proxy, path, name, echo, body).await {
+    match proxy::post_json(wire.client, wire.proxy, wire.launch, path, name, echo, body).await {
         Ok(reply) => Some(reply),
         Err(err) => {
             wire.errors.push(format!("{name}: {err:#}"));
@@ -1085,6 +1087,7 @@ async fn policy_block(out: &Path, aws: &str) -> Check {
     let messages = proxy::post_json(
         &client,
         &proxy.url,
+        &proxy.launch_token,
         "/v1/messages",
         "block-messages",
         EchoMode::None,
@@ -1094,6 +1097,7 @@ async fn policy_block(out: &Path, aws: &str) -> Check {
     let responses = proxy::post_json(
         &client,
         &proxy.url,
+        &proxy.launch_token,
         "/v1/responses",
         "block-responses",
         EchoMode::None,
@@ -1171,6 +1175,7 @@ async fn policy_warn(out: &Path, pat: &str) -> Check {
     let reply = proxy::post_json(
         &client,
         &proxy.url,
+        &proxy.launch_token,
         "/v1/responses",
         "warn-pat",
         EchoMode::None,
@@ -1204,6 +1209,7 @@ async fn policy_observe(out: &Path, aws: &str) -> Check {
     let reply = proxy::post_json(
         &client,
         &proxy.url,
+        &proxy.launch_token,
         "/v1/messages",
         "observe-aws",
         EchoMode::None,
@@ -1242,6 +1248,7 @@ async fn policy_custom(out: &Path, aws: &str, custom: &str) -> Check {
     let reply = proxy::post_json(
         &client,
         &proxy.url,
+        &proxy.launch_token,
         "/v1/messages",
         "custom-warn",
         EchoMode::None,

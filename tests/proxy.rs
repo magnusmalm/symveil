@@ -38,6 +38,7 @@ struct Recorded {
     accept_encoding: Option<String>,
     content_encoding: Option<String>,
     content_length: Option<String>,
+    launch: Option<String>,
 }
 
 #[tokio::test]
@@ -873,6 +874,7 @@ async fn mock_handler(State(state): State<MockState>, req: Request<Body>) -> Res
             accept_encoding: header_string(&headers, "accept-encoding"),
             content_encoding: header_string(&headers, "content-encoding"),
             content_length: header_string(&headers, "content-length"),
+            launch: header_string(&headers, "x-symveil-launch"),
         });
         hits.len() - 1
     };
@@ -2170,5 +2172,84 @@ async fn unknown_placeholders_are_counted_without_the_token() {
     let logged = log_lines_containing("unknown_placeholders");
     assert!(logged.contains("unknown_placeholders=1"), "{logged}");
     assert!(!logged.contains(token), "{logged}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn launch_token_refuses_a_stale_client_and_is_stripped_upstream() {
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let wrong = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let (openai, hits) = spawn_mock(b"{}".to_vec(), false).await;
+    let (anthropic, _) = spawn_mock(b"{}".to_vec(), false).await;
+    let dir = temp_dir("launch-token");
+    let mut state = AppState::new(
+        build_engine(Vault::ephemeral(), &RedactSection::default()).unwrap(),
+        openai,
+        anthropic,
+        AuditLog::open(&dir.join("audit.jsonl")).unwrap(),
+        30,
+    )
+    .unwrap();
+    state.launch_token = Some(token.to_string());
+    let proxy = spawn_proxy(state).await;
+    let client = reqwest::Client::new();
+    let body = r#"{"model":"gpt-test","messages":[{"role":"user","content":"hello"}]}"#;
+
+    let health = client.get(format!("{proxy}/health")).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+
+    let missing = client
+        .post(format!("{proxy}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 403);
+    let missing_body = missing.text().await.unwrap();
+    assert!(missing_body.contains("launch token"), "{missing_body}");
+    assert!(missing_body.contains("another launch"), "{missing_body}");
+    assert!(!missing_body.contains(token), "{missing_body}");
+
+    let stale = client
+        .post(format!("{proxy}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .header("x-symveil-launch", wrong)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 403);
+    let stale_body = stale.text().await.unwrap();
+    assert!(stale_body.contains("launch token"), "{stale_body}");
+    assert!(!stale_body.contains(token), "{stale_body}");
+    assert!(!stale_body.contains(wrong), "{stale_body}");
+
+    let ok = client
+        .post(format!("{proxy}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .header("x-symveil-launch", token)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+
+    let prefixed = client
+        .post(format!("{proxy}/t/{token}/v1/chat/completions?beta=true"))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prefixed.status(), 200);
+
+    let seen = hits.lock().unwrap();
+    assert_eq!(seen.len(), 2, "a refused client must not reach upstream");
+    for hit in seen.iter() {
+        assert!(hit.launch.is_none());
+        assert!(!hit.path.contains(token), "{}", hit.path);
+        assert_eq!(hit.path, "/v1/chat/completions");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

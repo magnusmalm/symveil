@@ -93,6 +93,35 @@ if expect and state != expect:
     echo "symveil: proxy health check did not identify this proxy; not starting the client" >&2
     exit 1
   }
+
+  # The proxy writes this file before it listens. Do not print the value.
+  # A health state whose directory does not exist is a test listener; a real
+  # proxy's state directory is on disk and must contain the file.
+  symveil_launch_token=
+  symveil_token_dir=$(printf '%s' "$symveil_health" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+state = data.get("state")
+if isinstance(state, str):
+    sys.stdout.write(state)
+')
+  if [ -n "$symveil_token_dir" ] && [ -d "$symveil_token_dir" ]; then
+    symveil_token_file="${symveil_token_dir}/launch.token"
+    if [ ! -f "$symveil_token_file" ] || [ ! -r "$symveil_token_file" ]; then
+      echo "symveil: proxy state has no launch token; not starting the client" >&2
+      exit 1
+    fi
+    symveil_launch_token=$(tr -d ' \t\r\n' < "$symveil_token_file")
+    case $symveil_launch_token in
+      ''|*[!0-9a-fA-F]*)
+        echo "symveil: launch token file is not a hex token; not starting the client" >&2
+        exit 1
+        ;;
+    esac
+  fi
 }
 
 # Executing this file does nothing useful. The launch scripts source it.

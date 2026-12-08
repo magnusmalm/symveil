@@ -335,9 +335,14 @@ PY
   if [ -z "$proxy_origin" ]; then
     die "proxy did not listen"
   fi
+  if [ ! -r "$state/launch.token" ]; then
+    die "launch token was not written"
+  fi
+  launch=$(tr -d ' \t\r\n' < "$state/launch.token")
   curl -sS -D "$work/first.hdr" -o "$work/first.body" \
     -H 'content-type: application/json' \
     -H 'anthropic-version: 2023-06-01' \
+    -H "x-symveil-launch: ${launch}" \
     --data "{\"model\":\"claude-test\",\"max_tokens\":16,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"note ${term}\"}]}" \
     "${proxy_origin}/v1/messages" || die "first request failed"
   if grep -q "$term" "$work/first.body"; then
@@ -353,6 +358,7 @@ PY
   curl -sS -o "$work/second.body" \
     -H 'content-type: application/json' \
     -H 'anthropic-version: 2023-06-01' \
+    -H "x-symveil-launch: ${launch}" \
     --data "{\"model\":\"claude-test\",\"max_tokens\":16,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"continue\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"consider ${token}\",\"signature\":\"sig-synthetic\"},{\"type\":\"text\",\"text\":\"ok\"}]}]}" \
     "${proxy_origin}/v1/messages" || die "second request failed"
   if grep -q "$term" "$work/hits"; then

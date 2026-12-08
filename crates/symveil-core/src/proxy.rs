@@ -57,6 +57,9 @@ pub struct AppState {
     pub pid: u32,
     /// Canonical `SYMVEIL_STATE` reported by `GET /health`. Empty when unset.
     pub state_dir: String,
+    /// Per-launch client token. `None` in library tests, which do not bind a
+    /// port for a launched client. The proxy process always sets this.
+    pub launch_token: Option<String>,
 }
 
 impl AppState {
@@ -79,6 +82,7 @@ impl AppState {
             watch: None,
             pid: 0,
             state_dir: String::new(),
+            launch_token: None,
         })
     }
 
@@ -222,6 +226,118 @@ async fn health(State(state): State<AppState>) -> Response {
     health_json(&state)
 }
 
+/// Header the launch scripts set. Never forwarded and never logged.
+pub const LAUNCH_HEADER: &str = "x-symveil-launch";
+
+const LAUNCH_REFUSAL: &str = "symveil refused this request: the launch token is missing or does not match this proxy. A client from another launch is not served.";
+
+/// Write `$SYMVEIL_STATE/launch.token` mode 0600 and return the token.
+/// The caller must not print the return value.
+pub fn write_launch_token(dir: &std::path::Path) -> Result<String> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let token = generate_launch_token();
+    let path = dir.join("launch.token");
+    crate::perms::write_atomic_private(&path, format!("{token}\n").as_bytes())?;
+    Ok(token)
+}
+
+/// A fresh token. Callers that have a state directory use [`write_launch_token`]
+/// so the launch scripts can read it. Do not print the result.
+pub fn mint_launch_token() -> String {
+    generate_launch_token()
+}
+
+fn generate_launch_token() -> String {
+    use aes_gcm::aead::rand_core::RngCore;
+    let mut raw = [0u8; 32];
+    aes_gcm::aead::OsRng.fill_bytes(&mut raw);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in raw {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// `Ok` is the path with a `/t/<token>` prefix removed. The token itself is
+/// not in the returned strings.
+fn admit_launch(
+    state: &AppState,
+    path_and_query: &str,
+    headers: &HeaderMap,
+) -> std::result::Result<(String, String), Box<Response>> {
+    let Some(expected) = &state.launch_token else {
+        let path = path_and_query
+            .split_once('?')
+            .map(|(path, _)| path)
+            .unwrap_or(path_and_query)
+            .to_string();
+        return Ok((path_and_query.to_string(), path));
+    };
+    let (stripped, path_token) = strip_launch_prefix(path_and_query);
+    let header_token = headers
+        .get(LAUNCH_HEADER)
+        .map(|value| value.to_str().unwrap_or("").trim().to_string());
+    if !launch_presented(expected, header_token.as_deref(), path_token.as_deref()) {
+        tracing::warn!("refused a request whose launch token is missing or wrong");
+        state.watch_refused("none", "", "launch-token", 0);
+        return Err(Box::new(error_response(
+            StatusCode::FORBIDDEN,
+            LAUNCH_REFUSAL,
+        )));
+    }
+    let path = stripped
+        .split_once('?')
+        .map(|(path, _)| path)
+        .unwrap_or(stripped.as_str())
+        .to_string();
+    Ok((stripped, path))
+}
+
+fn strip_launch_prefix(path_and_query: &str) -> (String, Option<String>) {
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path_and_query, None),
+    };
+    let Some(rest) = path.strip_prefix("/t/") else {
+        return (path_and_query.to_string(), None);
+    };
+    let Some((token, tail)) = rest.split_once('/') else {
+        return (path_and_query.to_string(), Some(rest.to_string()));
+    };
+    let stripped_path = format!("/{tail}");
+    let stripped = match query {
+        Some(query) => format!("{stripped_path}?{query}"),
+        None => stripped_path,
+    };
+    (stripped, Some(token.to_string()))
+}
+
+fn launch_presented(expected: &str, header: Option<&str>, path: Option<&str>) -> bool {
+    match (header, path) {
+        (None, None) => false,
+        (Some(header), None) => tokens_match(expected, header),
+        (None, Some(path)) => tokens_match(expected, path),
+        (Some(header), Some(path)) => {
+            tokens_match(expected, header) && tokens_match(expected, path)
+        }
+    }
+}
+
+fn tokens_match(expected: &str, got: &str) -> bool {
+    let expected = expected.as_bytes();
+    let got = got.as_bytes();
+    if expected.len() != got.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in expected.iter().zip(got.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
 fn health_json(state: &AppState) -> Response {
     let state_dir = serde_json::to_string(&state.state_dir).unwrap_or_else(|_| "\"\"".to_string());
     json_response(
@@ -235,13 +351,20 @@ fn health_json(state: &AppState) -> Response {
 
 async fn proxy_request(State(state): State<AppState>, req: Request<Body>) -> Response {
     let method = req.method().clone();
-    let path_and_query = req
+    let raw_path_and_query = req
         .uri()
         .path_and_query()
         .map(|value| value.as_str().to_string())
         .unwrap_or_else(|| req.uri().path().to_string());
-    let path = req.uri().path().to_string();
+    let raw_path = req.uri().path().to_string();
     let headers = req.headers().clone();
+    if raw_path == "/health" {
+        return health_json(&state);
+    }
+    let (path_and_query, path) = match admit_launch(&state, &raw_path_and_query, &headers) {
+        Ok(parts) => parts,
+        Err(response) => return *response,
+    };
 
     let (provider, route) = match provider::resolve(&path) {
         Some(provider) => (provider, provider.route()),
@@ -701,7 +824,10 @@ fn forward_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
         // anthropic-version are copied as opaque bytes. Their values are not
         // logged, stored, or printed. A claude.ai login puts the OAuth bearer
         // in Authorization and an OAuth capability in anthropic-beta.
-        if is_hop(name.as_str()) || name.as_str().eq_ignore_ascii_case("content-encoding") {
+        if is_hop(name.as_str())
+            || name.as_str().eq_ignore_ascii_case("content-encoding")
+            || name.as_str().eq_ignore_ascii_case(LAUNCH_HEADER)
+        {
             continue;
         }
         let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()) else {

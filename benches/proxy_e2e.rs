@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         &client,
         &proxy.url,
         &mock.base,
+        &proxy.launch_token,
         "/v1/chat/completions",
         chat.bytes.clone(),
         samples,
@@ -92,6 +93,7 @@ async fn main() -> anyhow::Result<()> {
         &client,
         &proxy.url,
         &mock.base,
+        &proxy.launch_token,
         "/v1/messages",
         messages.bytes,
         samples,
@@ -101,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
         &client,
         &proxy.url,
         &mock.base,
+        &proxy.launch_token,
         "/v1/responses",
         responses,
         samples.max(3) / 2 + 1,
@@ -133,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
             &client,
             &proxy.url,
             &mock.base,
+            &proxy.launch_token,
             label,
             path,
             body,
@@ -463,6 +467,7 @@ fn symveil_bin() -> PathBuf {
 struct ProxyChild {
     child: Child,
     url: String,
+    launch_token: String,
 }
 
 impl Drop for ProxyChild {
@@ -527,7 +532,18 @@ fn spawn_proxy(workspace: &Workspace, upstream: &str) -> anyhow::Result<ProxyChi
     if !url.starts_with("http://127.0.0.1:") {
         anyhow::bail!("proxy listened on {url}");
     }
-    Ok(ProxyChild { child, url })
+    let launch_token = std::fs::read_to_string(state.join("launch.token"))
+        .map_err(|err| anyhow::anyhow!("read launch.token: {err}"))?
+        .trim()
+        .to_string();
+    if launch_token.is_empty() {
+        anyhow::bail!("launch.token was empty");
+    }
+    Ok(ProxyChild {
+        child,
+        url,
+        launch_token,
+    })
 }
 
 async fn startup_samples(
@@ -574,18 +590,19 @@ async fn measure_latency(
     client: &reqwest::Client,
     proxy: &str,
     mock: &str,
+    launch: &str,
     path: &str,
     body: Vec<u8>,
     samples: usize,
 ) -> anyhow::Result<()> {
-    let cold = round_trip(client, &format!("{proxy}{path}"), body.clone()).await?;
-    let _ = round_trip(client, &format!("{mock}{path}"), body.clone()).await?;
+    let cold = round_trip(client, &format!("{proxy}{path}"), launch, body.clone()).await?;
+    let _ = round_trip(client, &format!("{mock}{path}"), launch, body.clone()).await?;
     let mut added = Vec::with_capacity(samples);
     let mut via = Vec::with_capacity(samples);
     let mut direct = Vec::with_capacity(samples);
     for _ in 0..samples {
-        let proxy_ms = round_trip(client, &format!("{proxy}{path}"), body.clone()).await?;
-        let direct_ms = round_trip(client, &format!("{mock}{path}"), body.clone()).await?;
+        let proxy_ms = round_trip(client, &format!("{proxy}{path}"), launch, body.clone()).await?;
+        let direct_ms = round_trip(client, &format!("{mock}{path}"), launch, body.clone()).await?;
         via.push(proxy_ms);
         direct.push(direct_ms);
         added.push(proxy_ms - direct_ms);
@@ -601,22 +618,24 @@ async fn measure_latency(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn measure_ttft(
     client: &reqwest::Client,
     proxy: &str,
     mock: &str,
+    launch: &str,
     label: &str,
     path: &str,
     body: Vec<u8>,
     samples: usize,
 ) -> anyhow::Result<()> {
-    let _ = first_byte(client, &format!("{proxy}{path}"), body.clone()).await?;
+    let _ = first_byte(client, &format!("{proxy}{path}"), launch, body.clone()).await?;
     let mut added = Vec::with_capacity(samples);
     let mut via = Vec::with_capacity(samples);
     let mut direct = Vec::with_capacity(samples);
     for _ in 0..samples {
-        let proxy_ms = first_byte(client, &format!("{proxy}{path}"), body.clone()).await?;
-        let direct_ms = first_byte(client, &format!("{mock}{path}"), body.clone()).await?;
+        let proxy_ms = first_byte(client, &format!("{proxy}{path}"), launch, body.clone()).await?;
+        let direct_ms = first_byte(client, &format!("{mock}{path}"), launch, body.clone()).await?;
         via.push(proxy_ms);
         direct.push(direct_ms);
         added.push(proxy_ms - direct_ms);
@@ -632,11 +651,17 @@ async fn measure_ttft(
     Ok(())
 }
 
-async fn round_trip(client: &reqwest::Client, url: &str, body: Vec<u8>) -> anyhow::Result<f64> {
+async fn round_trip(
+    client: &reqwest::Client,
+    url: &str,
+    launch: &str,
+    body: Vec<u8>,
+) -> anyhow::Result<f64> {
     let started = Instant::now();
     let response = client
         .post(url)
         .header(header::CONTENT_TYPE.as_str(), "application/json")
+        .header("x-symveil-launch", launch)
         .body(body)
         .send()
         .await?;
@@ -650,11 +675,17 @@ async fn round_trip(client: &reqwest::Client, url: &str, body: Vec<u8>) -> anyho
     Ok(elapsed)
 }
 
-async fn first_byte(client: &reqwest::Client, url: &str, body: Vec<u8>) -> anyhow::Result<f64> {
+async fn first_byte(
+    client: &reqwest::Client,
+    url: &str,
+    launch: &str,
+    body: Vec<u8>,
+) -> anyhow::Result<f64> {
     let started = Instant::now();
     let mut response = client
         .post(url)
         .header(header::CONTENT_TYPE.as_str(), "application/json")
+        .header("x-symveil-launch", launch)
         .body(body)
         .send()
         .await?;

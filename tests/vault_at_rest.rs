@@ -95,6 +95,13 @@ async fn proxy_masks_a_secret_and_restores_it_after_restart() {
     let response = client
         .post(format!("{}/v1/chat/completions", proxy.url))
         .header("content-type", "application/json")
+        .header(
+            "x-symveil-launch",
+            std::fs::read_to_string(symveil_dir.join("launch.token"))
+                .unwrap()
+                .trim()
+                .to_string(),
+        )
         .body(format!(
             r#"{{"model":"gpt-test","messages":[{{"role":"user","content":"token {SECRET}"}}]}}"#
         ))
@@ -109,6 +116,11 @@ async fn proxy_masks_a_secret_and_restores_it_after_restart() {
 
     assert_no_secret(&symveil_dir);
     assert!(!proxy.logs().contains(SECRET), "{}", proxy.logs());
+    let launch = std::fs::read_to_string(symveil_dir.join("launch.token")).unwrap();
+    assert!(
+        !proxy.logs().contains(launch.trim()),
+        "proxy log contains the launch token"
+    );
     let on_disk: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&vault_path).unwrap()).unwrap();
     assert_eq!(on_disk["version"].as_u64(), Some(2));
@@ -117,6 +129,7 @@ async fn proxy_masks_a_secret_and_restores_it_after_restart() {
         names_in(&symveil_dir),
         vec![
             "audit.jsonl".to_string(),
+            "launch.token".to_string(),
             "vault.json".to_string(),
             "vault.key".to_string(),
             "watch.sock".to_string()
@@ -128,6 +141,7 @@ async fn proxy_masks_a_secret_and_restores_it_after_restart() {
         assert_eq!(mode_bits(&vault_path), 0o600);
         assert_eq!(mode_bits(&vault_key_path(&vault_path)), 0o600);
         assert_eq!(mode_bits(&symveil_dir.join("audit.jsonl")), 0o600);
+        assert_eq!(mode_bits(&symveil_dir.join("launch.token")), 0o600);
         assert_eq!(mode_bits(&symveil_dir.join("watch.sock")), 0o600);
     }
     assert!(
@@ -145,6 +159,13 @@ async fn proxy_masks_a_secret_and_restores_it_after_restart() {
     let response = client
         .post(format!("{}/v1/chat/completions", restarted.url))
         .header("content-type", "application/json")
+        .header(
+            "x-symveil-launch",
+            std::fs::read_to_string(symveil_dir.join("launch.token"))
+                .unwrap()
+                .trim()
+                .to_string(),
+        )
         .body(r#"{"model":"gpt-test","messages":[{"role":"user","content":"again"}]}"#)
         .send()
         .await
@@ -208,6 +229,13 @@ async fn proxy_migrates_a_plaintext_vault_and_restores_the_old_placeholder() {
     let response = client
         .post(format!("{}/v1/chat/completions", proxy.url))
         .header("content-type", "application/json")
+        .header(
+            "x-symveil-launch",
+            std::fs::read_to_string(symveil_dir.join("launch.token"))
+                .unwrap()
+                .trim()
+                .to_string(),
+        )
         .body(format!(
             r#"{{"model":"gpt-test","messages":[{{"role":"user","content":"token {SECRET}"}}]}}"#
         ))
@@ -243,6 +271,13 @@ async fn proxy_migrates_a_plaintext_vault_and_restores_the_old_placeholder() {
     let response = client
         .post(format!("{}/v1/chat/completions", restarted.url))
         .header("content-type", "application/json")
+        .header(
+            "x-symveil-launch",
+            std::fs::read_to_string(symveil_dir.join("launch.token"))
+                .unwrap()
+                .trim()
+                .to_string(),
+        )
         .body(r#"{"model":"gpt-test","messages":[{"role":"user","content":"again"}]}"#)
         .send()
         .await

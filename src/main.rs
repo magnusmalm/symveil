@@ -576,6 +576,13 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
     state.state_dir = symveil::config::resolved_state_dir()
         .map(|path| path.display().to_string())
         .unwrap_or_default();
+    // Before listen. A ready `/health` means the file is already there.
+    // The token is not printed and is not written to the proxy log.
+    state.launch_token = Some(if state.state_dir.is_empty() {
+        proxy::mint_launch_token()
+    } else {
+        proxy::write_launch_token(std::path::Path::new(&state.state_dir))?
+    });
 
     let addr: SocketAddr = format!("{}:{}", cfg.proxy.listen, cfg.proxy.port)
         .parse()
@@ -585,6 +592,9 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
         .with_context(|| format!("bind {addr}"))?;
     let bound = listener.local_addr().context("local address")?;
     eprintln!("symveil listening on http://{bound}");
+    eprintln!(
+        "  launch      token required (x-symveil-launch or a /t/<token> path prefix). The token is not printed."
+    );
     eprintln!("  openai      {}", cfg.proxy.openai_base);
     eprintln!("  anthropic   {}", cfg.proxy.anthropic_base);
     eprintln!("  gemini      {}", cfg.proxy.gemini_base);
