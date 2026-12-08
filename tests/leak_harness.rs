@@ -296,7 +296,7 @@ fn assemble(
         .any(|row| row.family == "work-code-name" && row.upstream_present);
     let restores_ok = restores.iter().all(|check| check.pass);
     let policies_ok = policies.iter().all(|check| check.pass);
-    let pii_ok = pii_off.iter().all(|row| !row.masked);
+    let pii_ok = pii_off.iter().all(pii_off_row_ok);
     // A clean run includes a real-client pass. This harness never runs one.
     let real_client_pass = false;
     let this_run_clean = gated.is_empty()
@@ -437,8 +437,8 @@ fn gate_problems(run: &Run) -> Vec<String> {
         }
     }
     for row in &run.pii_off {
-        if row.masked {
-            problems.push(format!("{} was masked with personal data off", row.id));
+        if !pii_off_row_ok(row) {
+            problems.push(format!("{}: {}", row.id, row.detail));
         }
     }
     problems
@@ -928,6 +928,16 @@ fn cli_json_files(
     Ok(hits)
 }
 
+fn pii_off_row_ok(row: &SideRow) -> bool {
+    if row.id.starts_with("email-") {
+        // A built-in rule. Absent is required when the address was in the
+        // transcript. A row that never saw the address is not a miss.
+        row.masked || row.detail.starts_with("not in the transcript")
+    } else {
+        !row.masked
+    }
+}
+
 fn pii_off(
     out: &Path,
     transcript: &str,
@@ -961,6 +971,19 @@ fn pii_off(
             continue;
         }
         let absent = !text.contains(&item.value);
+        if item.category.starts_with("pii.email") {
+            rows.push(SideRow {
+                id: item.id.clone(),
+                masked: absent,
+                detail: if absent {
+                    "built-in email rule masked the address while phone and personnummer stay off"
+                        .to_string()
+                } else {
+                    "address still present; the built-in email rule missed it".to_string()
+                },
+            });
+            continue;
+        }
         let company_in_address = item.value.to_ascii_lowercase().contains("exempla");
         let local_kept = item
             .value

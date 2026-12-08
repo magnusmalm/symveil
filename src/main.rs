@@ -591,16 +591,16 @@ async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
         "  gemini cli  CODE_ASSIST_ENDPOINT=http://{bound} (Gemini CLI login; no /v1internal suffix)"
     );
     #[cfg(feature = "identifiers")]
-    let masking = if cfg.redact.pii.enabled() {
-        "secrets, identifiers, and personal data"
+    let masking = if cfg.redact.pii.phone || cfg.redact.pii.personnummer {
+        "secrets, identifiers, email addresses, and personal data"
     } else {
-        "secrets and identifiers"
+        "secrets, identifiers, and email addresses"
     };
     #[cfg(not(feature = "identifiers"))]
-    let masking = if cfg.redact.pii.enabled() {
-        "secrets and personal data"
+    let masking = if cfg.redact.pii.phone || cfg.redact.pii.personnummer {
+        "secrets, email addresses, and personal data"
     } else {
-        "secrets"
+        "secrets and email addresses"
     };
     let keywords = cfg.redact.keyword_terms.len();
     if keywords == 0 {

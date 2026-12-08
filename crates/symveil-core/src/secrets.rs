@@ -399,8 +399,15 @@ http://builder:1234@db.example/app
 mailto:dev@example.com
 ";
         let (out, rules) = masked(input);
-        assert!(rules.is_empty(), "{out}");
-        assert_eq!(out, input);
+        // `mailto:` is a mailbox. URL userinfo (`user@host` after `://`) is not.
+        assert_eq!(rules, vec!["email".to_string()], "{out}");
+        assert!(!out.contains("dev@example.com"), "{out}");
+        assert!(out.contains("postgres://app@db.example/app"), "{out}");
+        assert!(
+            out.contains("postgres://app:changeme@db.example/app"),
+            "{out}"
+        );
+        assert!(out.contains("http://builder:1234@db.example/app"), "{out}");
     }
 
     #[test]
