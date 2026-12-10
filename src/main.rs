@@ -73,6 +73,8 @@ enum Command {
     /// is the body that was forwarded. A refusal shows the tally and withholds
     /// the body. Nothing is sent off this machine.
     Watch(WatchArgs),
+    /// List vault entries. Values and placeholders are not printed.
+    Vault(VaultArgs),
     /// Scan a local tree and record names, secrets, and symbols to redact.
     ///
     /// Offline and read-only. No model and no network connection. The result
@@ -241,6 +243,35 @@ struct LearnArgs {
 }
 
 #[derive(clap::Args)]
+struct VaultArgs {
+    #[command(subcommand)]
+    cmd: VaultCmd,
+}
+
+#[derive(Subcommand)]
+enum VaultCmd {
+    /// Print one line per entry. The value, the placeholder, and any hash of
+    /// the value are not printed.
+    List(VaultListArgs),
+}
+
+#[derive(clap::Args)]
+struct VaultListArgs {
+    /// Repository root used to find the config.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Path to .symveil.toml. Defaults to the nearest file at or above the repo.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// State directory. Overrides `SYMVEIL_STATE` for this command.
+    #[arg(long)]
+    state: Option<PathBuf>,
+    /// Print the same fields as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
 struct TextArgs {
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -266,6 +297,7 @@ fn main() {
         }
         .map(|()| 0),
         Command::Check(args) => cmd_check(args),
+        Command::Vault(args) => cmd_vault(args),
         other => {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -320,6 +352,7 @@ async fn run_network(cmd: Command) -> Result<()> {
         Command::Redact(args) => cmd_text(args, true),
         Command::Restore(args) => cmd_text(args, false),
         Command::Check(_) => anyhow::bail!("check is not a networked command"),
+        Command::Vault(_) => anyhow::bail!("vault is not a networked command"),
         Command::Learn(_) => anyhow::bail!("learn is not a networked command"),
     }
 }
@@ -692,6 +725,61 @@ fn watch_socket(audit_path: &Path) -> PathBuf {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("watch.sock")
+}
+
+fn cmd_vault(args: VaultArgs) -> Result<i32> {
+    match args.cmd {
+        VaultCmd::List(args) => cmd_vault_list(args),
+    }
+}
+
+fn cmd_vault_list(args: VaultListArgs) -> Result<i32> {
+    let (root, cfg) = load_context(&args.repo, args.config.as_deref())?;
+    let path = vault_list_path(&root, &cfg, args.state.as_deref());
+    let rows = if path.is_file() {
+        Vault::load(&path)?.list_metadata()
+    } else {
+        Vec::new()
+    };
+    if args.json {
+        let body: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                serde_json::json!({
+                    "index": index,
+                    "category": row.category.as_str(),
+                    "rule": row.rule,
+                    "len": row.len_chars,
+                    "learned": row.learned,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&body)?);
+    } else {
+        for (index, row) in rows.iter().enumerate() {
+            let rule = row.rule.as_deref().unwrap_or("-");
+            let learned = if row.learned { "yes" } else { "no" };
+            println!(
+                "{index} category={} rule={rule} len={} learned={learned}",
+                row.category.as_str(),
+                row.len_chars
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn vault_list_path(root: &Path, cfg: &Config, state: Option<&Path>) -> PathBuf {
+    let configured = cfg.proxy.vault.as_str();
+    let path = PathBuf::from(configured);
+    if path.is_absolute() {
+        return path;
+    }
+    if let Some(state) = state {
+        return state.join(symveil::config::state_file_name(configured));
+    }
+    resolve_state_path(root, configured)
 }
 
 fn cmd_check(args: CheckArgs) -> Result<i32> {

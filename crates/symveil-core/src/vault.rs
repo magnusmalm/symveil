@@ -30,6 +30,15 @@ pub const LEGACY_TOKEN_LEN: usize = 15;
 const REFUSED: &str =
     "SymVeil left the vault unchanged and will not replace it with an empty vault.";
 
+/// One vault row safe to print. It has no original text and no placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultMetadata {
+    pub category: Category,
+    pub rule: Option<String>,
+    pub len_chars: usize,
+    pub learned: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
     pub original: String,
@@ -233,6 +242,23 @@ impl Vault {
 
     pub fn iter(&self) -> impl Iterator<Item = &Entry> {
         self.entries.values()
+    }
+
+    /// Entries for `symveil vault list`. The original text and the placeholder
+    /// are not included.
+    pub fn list_metadata(&self) -> Vec<VaultMetadata> {
+        self.entries
+            .values()
+            .map(|entry| VaultMetadata {
+                category: entry.category,
+                rule: entry.rule.clone(),
+                len_chars: entry.original.chars().count(),
+                learned: entry
+                    .rule
+                    .as_deref()
+                    .is_some_and(|rule| rule.starts_with("learned-")),
+            })
+            .collect()
     }
 
     pub fn len(&self) -> usize {
