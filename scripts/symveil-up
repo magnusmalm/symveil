@@ -6,9 +6,13 @@
 #
 # Usage: SYMVEIL_STATE=DIR scripts/symveil-up [--bypass-alarm] [--port N] [claude args...]
 #        scripts/symveil-up [--bypass-alarm] [--port N] DIR [claude args...]
+#        scripts/symveil-up --stop [--force] [--port N]
+#        scripts/symveil-up --takeover [--yes] [--force] [claude args...]
 # The proxy listens on 127.0.0.1:8787 unless --port or SYMVEIL_PORT is set.
 # --port wins over SYMVEIL_PORT. A busy port, or a listener that is not this
-# proxy, exits non-zero and does not start the client.
+# proxy, exits non-zero and does not start the client. The message names the
+# holder and the commands that close it. --stop signals that session.
+# --takeover stops it and then starts. --yes skips the takeover prompt.
 # SYMVEIL_BIN overrides the release binary (tests).
 # --bypass-alarm warns when the client this launch starts connects to a TCP port
 # other than the proxy. Loopback is ignored. Other clients on the machine are
@@ -73,11 +77,312 @@ read_health() {
   return 1
 }
 
-refuse_other_listener() {
-  if [ -n "${got_pid:-}" ]; then
-    die "port ${port} is answered by pid ${got_pid} (state ${got_state}), not the proxy just started (pid ${proxy_pid}, state ${state}). Not starting the client."
+same_uid() {
+  pid=$1
+  [ -r "/proc/${pid}/status" ] || return 1
+  uid=$(awk '/^Uid:/ { print $2; exit }' "/proc/${pid}/status")
+  [ "$uid" = "$(id -u)" ]
+}
+
+cmdline_of() {
+  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true
+}
+
+# A reused pid is left alone unless it is still the kind of process recorded.
+pid_role_ok() {
+  pid=$1
+  role=$2
+  same_uid "$pid" || return 1
+  cmd=$(cmdline_of "$pid")
+  case $role in
+    proxy)
+      printf '%s' "$cmd" | grep -q symveil && printf '%s' "$cmd" | grep -q proxy
+      ;;
+    client)
+      printf '%s' "$cmd" | grep -q claude
+      ;;
+    up)
+      printf '%s' "$cmd" | grep -q symveil-up
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# A zombie has already exited. kill -0 still succeeds until the parent reaps it,
+# which would make a stop wait the full timeout for a process that is gone.
+pid_alive() {
+  [ -n "${1:-}" ] && [ "$1" != 0 ] || return 1
+  # Do not assign this to state. That name is the session directory.
+  proc_state=$(sed -n 's/.*) //p' "/proc/${1}/stat" 2>/dev/null | awk '{ print $1; exit }')
+  [ -n "$proc_state" ] && [ "$proc_state" != Z ]
+}
+
+session_field() {
+  python3 - "$1" "$2" << 'PY'
+import json, sys
+path, key = sys.argv[1], sys.argv[2]
+try:
+    data = json.load(open(path))
+except Exception:
+    raise SystemExit(2)
+value = data.get(key, "")
+if value is None:
+    value = ""
+sys.stdout.write(str(value))
+PY
+}
+
+write_session() {
+  SESSION_PATH=$state/session.json \
+  SESSION_UP=$$ \
+  SESSION_PROXY=${proxy_pid:-0} \
+  SESSION_CLIENT=${client_pid:-0} \
+  SESSION_TTY=${client_tty:-} \
+  SESSION_PORT=$port \
+  SESSION_STATE=$state \
+    python3 - << 'PY'
+import json, os, tempfile
+path = os.environ["SESSION_PATH"]
+body = {
+    "up_pid": int(os.environ["SESSION_UP"]),
+    "proxy_pid": int(os.environ["SESSION_PROXY"] or "0"),
+    "client_pid": int(os.environ["SESSION_CLIENT"] or "0"),
+    "client_tty": os.environ.get("SESSION_TTY", ""),
+    "port": int(os.environ["SESSION_PORT"]),
+    "started": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "state": os.environ["SESSION_STATE"],
+}
+directory = os.path.dirname(path)
+fd, tmp = tempfile.mkstemp(dir=directory, prefix=".session.")
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(body, handle, separators=(",", ":"))
+        handle.write("\n")
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+}
+
+# Called from the EXIT trap via cleanup. ShellCheck does not treat trap as a call.
+# shellcheck disable=SC2317
+remove_own_session() {
+  [ -n "${state:-}" ] && [ -f "$state/session.json" ] || return 0
+  owner=$(session_field "$state/session.json" up_pid 2>/dev/null || true)
+  if [ "$owner" = "$$" ]; then
+    rm -f "$state/session.json"
   fi
-  die "port ${port} is answered by another process, not the proxy just started (pid ${proxy_pid}, state ${state}). Not starting the client."
+}
+
+session_age() {
+  started=$1
+  [ -n "$started" ] || {
+    printf '%s' unknown
+    return 0
+  }
+  python3 -c '
+import sys
+from datetime import datetime, timezone
+raw = sys.argv[1]
+try:
+    start = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+except Exception:
+    sys.stdout.write("unknown")
+    raise SystemExit(0)
+secs = int((datetime.now(timezone.utc) - start).total_seconds())
+if secs < 0:
+    secs = 0
+if secs < 90:
+    sys.stdout.write("%ds" % secs)
+elif secs < 5400:
+    sys.stdout.write("%dm" % (secs // 60))
+else:
+    sys.stdout.write("%dh" % (secs // 3600))
+' "$started" 2>/dev/null || printf '%s' unknown
+}
+
+tmux_pane_for() {
+  tty_path=$1
+  [ -n "$tty_path" ] || return 0
+  command -v tmux >/dev/null 2>&1 || return 0
+  tmux list-panes -a -F '#{pane_tty} #{session_name}:#{window_index}.#{pane_index}' 2>/dev/null \
+    | awk -v tty="$tty_path" '$1 == tty { print $2; exit }'
+}
+
+signal_and_wait() {
+  pid=$1
+  role=$2
+  label=$3
+  if ! pid_alive "$pid"; then
+    echo "symveil-up: ${label} pid ${pid} is not running" >&2
+    return 0
+  fi
+  if ! pid_role_ok "$pid" "$role"; then
+    echo "symveil-up: ${label} pid ${pid} does not match a ${role}. Not signalling it." >&2
+    return 0
+  fi
+  echo "symveil-up: stopping ${label} pid ${pid}" >&2
+  kill -TERM "$pid" 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 50 ]; do
+    if ! pid_alive "$pid"; then
+      echo "symveil-up: ${label} pid ${pid} exited" >&2
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 0.2
+  done
+  if [ "${force:-0}" -eq 1 ] && pid_role_ok "$pid" "$role"; then
+    echo "symveil-up: forcing ${label} pid ${pid}" >&2
+    kill -KILL "$pid" 2>/dev/null || true
+    sleep 0.2
+    if ! pid_alive "$pid"; then
+      echo "symveil-up: ${label} pid ${pid} exited" >&2
+      return 0
+    fi
+  fi
+  echo "symveil-up: ${label} pid ${pid} is still running" >&2
+  return 1
+}
+
+port_is_free() {
+  probe=$(curl --proto '=http,https' -fsS --max-time 1 "http://127.0.0.1:${1}/health" 2>/dev/null || true)
+  [ -z "$probe" ]
+}
+
+# Stop the recorded session, and the symveil proxy that holds the port.
+# A listener that is not a symveil proxy is reported and not signalled.
+stop_holder() {
+  record=$state/session.json
+  rec_proxy=
+  rec_client=
+  rec_port=
+  if [ -f "$record" ]; then
+    rec_proxy=$(session_field "$record" proxy_pid 2>/dev/null || true)
+    rec_client=$(session_field "$record" client_pid 2>/dev/null || true)
+    rec_port=$(session_field "$record" port 2>/dev/null || true)
+    if ! pid_alive "$rec_proxy" || ! pid_role_ok "$rec_proxy" proxy; then
+      rec_proxy=
+      rec_client=
+    fi
+  fi
+  holder_pid=
+  holder_state=
+  foreign=0
+  body=$(curl --proto '=http,https' -fsS --max-time 1 "http://127.0.0.1:${port}/health" 2>/dev/null || true)
+  if [ -n "$body" ]; then
+    parsed=$(printf '%s' "$body" | health_identity) || parsed=foreign
+    case $parsed in
+      foreign)
+        foreign=1
+        ;;
+      *)
+        holder_pid=$(printf '%s\n' "$parsed" | head -n 1)
+        holder_state=$(printf '%s\n' "$parsed" | tail -n +2)
+        if ! pid_role_ok "$holder_pid" proxy; then
+          foreign=1
+          holder_pid=
+          holder_state=
+        fi
+        ;;
+    esac
+  fi
+  if [ "$foreign" -eq 1 ]; then
+    echo "symveil-up: port ${port} is held by a process that is not a symveil proxy. Nothing was signalled." >&2
+    return 1
+  fi
+  if [ -z "$rec_proxy" ] && [ -z "$holder_pid" ]; then
+    echo "symveil-up: no symveil session to stop" >&2
+    return 0
+  fi
+  if [ -n "$holder_pid" ] && [ -n "$holder_state" ] && [ -f "$holder_state/session.json" ]; then
+    holder_client=$(session_field "$holder_state/session.json" client_pid 2>/dev/null || true)
+  else
+    holder_client=
+  fi
+  status=0
+  if [ -n "$rec_client" ]; then
+    signal_and_wait "$rec_client" client client || status=1
+  fi
+  if [ -n "$holder_client" ] && [ "$holder_client" != "${rec_client:-}" ]; then
+    signal_and_wait "$holder_client" client client || status=1
+  fi
+  if [ -n "$rec_proxy" ]; then
+    signal_and_wait "$rec_proxy" proxy proxy || status=1
+  fi
+  if [ -n "$holder_pid" ] && [ "$holder_pid" != "${rec_proxy:-}" ]; then
+    signal_and_wait "$holder_pid" proxy proxy || status=1
+  fi
+  check_port=${rec_port:-$port}
+  if port_is_free "$port" && { [ -z "$rec_port" ] || port_is_free "$check_port"; }; then
+    echo "symveil-up: port ${port} is free" >&2
+  else
+    echo "symveil-up: port ${port} is still answered" >&2
+    status=1
+  fi
+  return "$status"
+}
+
+confirm_takeover() {
+  if [ "$yes" -eq 1 ]; then
+    return 0
+  fi
+  if [ ! -t 0 ]; then
+    die "--takeover needs a terminal or --yes"
+  fi
+  printf '%s' "symveil-up: take over the symveil session on port ${port}? [y/N] " >&2
+  read -r answer || answer=
+  case $answer in
+    y|Y) ;;
+    *)
+      die "takeover declined"
+      ;;
+  esac
+}
+
+refuse_other_listener() {
+  holder_pid=${got_pid:-}
+  holder_state=${got_state:-}
+  age=unknown
+  client_note=
+  tty_note=
+  pane_note=
+  if [ -n "$holder_pid" ] && [ -n "$holder_state" ] && [ -f "$holder_state/session.json" ]; then
+    rec_proxy=$(session_field "$holder_state/session.json" proxy_pid 2>/dev/null || true)
+    if [ "$rec_proxy" = "$holder_pid" ]; then
+      started=$(session_field "$holder_state/session.json" started 2>/dev/null || true)
+      age=$(session_age "$started")
+      client_note=$(session_field "$holder_state/session.json" client_pid 2>/dev/null || true)
+      tty_note=$(session_field "$holder_state/session.json" client_tty 2>/dev/null || true)
+      pane_note=$(tmux_pane_for "$tty_note" || true)
+    fi
+  fi
+  [ -n "$client_note" ] || client_note=unknown
+  [ -n "$tty_note" ] || tty_note=unknown
+  if [ -n "$holder_pid" ]; then
+    echo "symveil-up: port ${port} is answered by pid ${holder_pid} (state ${holder_state}), age ${age}, client pid ${client_note}, tty ${tty_note}${pane_note:+, tmux pane ${pane_note}}, not the proxy just started (pid ${proxy_pid}, state ${state}). Not starting the client." >&2
+  else
+    echo "symveil-up: port ${port} is answered by another process, not the proxy just started (pid ${proxy_pid}, state ${state}). Not starting the client." >&2
+  fi
+  if [ -n "$pane_note" ]; then
+    echo "symveil-up: switch to that pane and type /exit" >&2
+  else
+    echo "symveil-up: switch to that client and type /exit" >&2
+  fi
+  if [ -n "$holder_state" ]; then
+    echo "symveil-up: SYMVEIL_STATE=${holder_state} ${script_dir}/symveil-up --stop" >&2
+  else
+    echo "symveil-up: ${script_dir}/symveil-up --stop --port ${port}" >&2
+  fi
+  echo "symveil-up: SYMVEIL_STATE=${state} ${script_dir}/symveil-up --takeover" >&2
+  exit 1
 }
 
 script_dir=$(unset CDPATH; cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
@@ -85,11 +390,31 @@ repo=$(cd -- "$script_dir/.." && pwd -P) || exit 1
 cwd=$(pwd -P) || exit 1
 
 bypass_alarm=0
+stop=0
+takeover=0
+yes=0
+force=0
 port=${SYMVEIL_PORT:-8787}
 while :; do
   case ${1:-} in
     --bypass-alarm)
       bypass_alarm=1
+      shift
+      ;;
+    --stop)
+      stop=1
+      shift
+      ;;
+    --takeover)
+      takeover=1
+      shift
+      ;;
+    --yes)
+      yes=1
+      shift
+      ;;
+    --force)
+      force=1
       shift
       ;;
     --port)
@@ -115,6 +440,22 @@ if [ $# -gt 0 ] && [ -d "$1" ]; then
     case ${1:-} in
       --bypass-alarm)
         bypass_alarm=1
+        shift
+        ;;
+      --stop)
+        stop=1
+        shift
+        ;;
+      --takeover)
+        takeover=1
+        shift
+        ;;
+      --yes)
+        yes=1
+        shift
+        ;;
+      --force)
+        force=1
         shift
         ;;
       --port)
@@ -161,21 +502,38 @@ case $state in
 esac
 export SYMVEIL_STATE="$state"
 
+if [ "$stop" -eq 1 ] && [ "$takeover" -eq 1 ]; then
+  die "--stop and --takeover cannot be used together"
+fi
+if [ "$stop" -eq 1 ] && [ $# -gt 0 ]; then
+  die "--stop does not take client arguments"
+fi
+
 case $port in
   ''|*[!0-9]*)
     die "SYMVEIL_PORT is not a number"
     ;;
 esac
 
-bin=${SYMVEIL_BIN:-$repo/target/release/symveil}
-if [ ! -x "$bin" ]; then
-  die "release build is missing (${bin}). Run cargo build --release --locked in the symveil checkout."
-fi
 if ! command -v curl >/dev/null 2>&1; then
   die "curl is required to check the proxy"
 fi
 if ! command -v python3 >/dev/null 2>&1; then
   die "python3 is required to read the check report"
+fi
+
+if [ "$takeover" -eq 1 ]; then
+  confirm_takeover
+  stop_holder || die "could not free port ${port}"
+fi
+if [ "$stop" -eq 1 ]; then
+  stop_holder
+  exit $?
+fi
+
+bin=${SYMVEIL_BIN:-$repo/target/release/symveil}
+if [ ! -x "$bin" ]; then
+  die "release build is missing (${bin}). Run cargo build --release --locked in the symveil checkout."
 fi
 
 keywords=$state/keywords.txt
@@ -246,11 +604,15 @@ reported=0
 cleanup() {
   if [ -n "${proxy_pid:-}" ]; then
     # The proxy may have started a child. The process group is the proxy pid
-    # when setsid is used below.
-    kill -- "-${proxy_pid}" 2>/dev/null || kill "$proxy_pid" 2>/dev/null || true
-    wait "$proxy_pid" 2>/dev/null || true
+    # when setsid is used below. A dropped session delivers SIGHUP here, and
+    # the proxy is in its own session, so this trap is what stops it.
+    if pid_alive "$proxy_pid"; then
+      kill -TERM -- "-${proxy_pid}" 2>/dev/null || kill -TERM "$proxy_pid" 2>/dev/null || true
+      wait "$proxy_pid" 2>/dev/null || true
+    fi
     proxy_pid=
   fi
+  remove_own_session
 }
 
 # Invoked from on_exit. ShellCheck does not treat trap as a call.
@@ -321,6 +683,7 @@ on_exit() {
   fi
 }
 trap on_exit EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -415,8 +778,17 @@ unset SYMVEIL_PROXY || true
 if [ -z "${CLAUDE_CODE_AUTO_MODE_SERVER+x}" ]; then
   export CLAUDE_CODE_AUTO_MODE_SERVER=0
 fi
+client_tty=
+if [ -t 0 ]; then
+  client_tty=$(tty 2>/dev/null || true)
+fi
+client_pid=0
+write_session || true
 set +e
-"$script_dir/symveil-claude" --disallowed-tools "WebFetch,WebSearch" "$@"
+"$script_dir/symveil-claude" --disallowed-tools "WebFetch,WebSearch" "$@" &
+client_pid=$!
+write_session || true
+wait "$client_pid"
 claude_status=$?
 set -e
 exit "$claude_status"
