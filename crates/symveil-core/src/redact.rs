@@ -732,7 +732,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Older assistant thinking that already contains a configured term.
+    /// Older assistant thinking that the refusal check would reject.
     /// The latest assistant message is kept when it is the last message:
     /// dropping that turn's thinking is not allowed. The plaintext is removed
     /// here and is not forwarded.
@@ -790,8 +790,20 @@ impl Engine {
         let Some(text) = map.get("thinking").and_then(Value::as_str) else {
             return false;
         };
-        let text = text.to_string();
-        self.sealed_leak(&text)
+        // Same predicate as the refusal walk for this field. A learned symbol
+        // or a secret span refuses thinking, so it has to be dropped here too.
+        // `seal_policy` is what picks that predicate, so the two cannot drift.
+        self.would_refuse_sealed(text, seal_policy("messages.0.content.0.thinking"))
+    }
+
+    /// The check [`note_sealed`] uses. Thinking drop calls this with the
+    /// policy for a thinking path, so a block is removed exactly when that
+    /// field would be refused.
+    fn would_refuse_sealed(&mut self, text: &str, policy: SealPolicy) -> bool {
+        match policy {
+            SealPolicy::Identifier => self.sealed_identifier(text),
+            SealPolicy::Strict => self.sealed_strict(text),
+        }
     }
 
     /// Identifier slot: a keyword, a non-codename vault term, or a builtin
@@ -864,11 +876,7 @@ impl Engine {
     }
 
     fn note_sealed(&mut self, text: &str, path: &str, policy: SealPolicy) {
-        let hit = match policy {
-            SealPolicy::Identifier => self.sealed_identifier(text),
-            SealPolicy::Strict => self.sealed_strict(text),
-        };
-        if hit {
+        if self.would_refuse_sealed(text, policy) {
             self.push_concealed(if path.is_empty() { "request" } else { path });
         }
     }
@@ -2920,6 +2928,159 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0]["type"], "text");
         assert!(!String::from_utf8(out).unwrap().contains(term));
+    }
+
+    fn engine_with_thinking_terms(drop_poisoned_thinking: bool) -> Engine {
+        let mut vault = Vault::ephemeral();
+        vault
+            .assign(
+                "zephyrvaultterm",
+                Category::Secret,
+                Some("vault-literal".into()),
+            )
+            .unwrap();
+        vault
+            .assign("zephyrcode", Category::Codename, Some("code-name".into()))
+            .unwrap();
+        Engine::new(
+            vault,
+            &RedactSection {
+                internal_domains: Vec::new(),
+                keyword_terms: vec!["qvark".into()],
+                secrets: vec![SecretRule {
+                    name: "learned-symbol-zephyrbuf".into(),
+                    regex: r"\bzephyrbuf\b".into(),
+                    action: None,
+                }],
+                drop_poisoned_thinking,
+                ..RedactSection::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// The drop check and the refusal check for thinking text are one predicate.
+    /// A learned symbol or a secret span has to count for both.
+    #[test]
+    fn thinking_drop_predicate_matches_the_refusal_predicate() {
+        let paths = [
+            "messages.0.content.0.thinking",
+            "messages.1.content.1.thinking",
+            "messages.3.content.0.thinking",
+        ];
+        for path in paths {
+            assert!(matches!(seal_policy(path), SealPolicy::Strict), "{path}");
+        }
+        let samples = [
+            ("keyword", "use qvark here", true),
+            ("vault", "see zephyrvaultterm", true),
+            ("learned", "see zephyrbuf", true),
+            ("secret", "use AKIAIOSFODNN7EXAMPLE", true),
+            ("codename", "see zephyrcode", false),
+            ("plain", "ordinary note", false),
+            ("empty", "", false),
+        ];
+        for (label, text, expect) in samples {
+            let mut engine = engine_with_thinking_terms(true);
+            let block = serde_json::json!({
+                "type": "thinking",
+                "thinking": text,
+                "signature": "sig"
+            });
+            let dropped = engine.poisoned_thinking_block(&block);
+            assert_eq!(dropped, expect, "{label}");
+            for path in paths {
+                engine.concealed_paths.clear();
+                engine.note_sealed(text, path, seal_policy(path));
+                let refused = !engine.concealed_paths.is_empty();
+                assert_eq!(dropped, refused, "{label} {path}");
+            }
+        }
+        let mut engine = engine_with_thinking_terms(true);
+        let prose = serde_json::json!({"type": "text", "text": "use qvark here"});
+        assert!(!engine.poisoned_thinking_block(&prose));
+    }
+
+    /// An older thinking block that holds a learned symbol or a builtin secret
+    /// is dropped when the switch is on, and refused when it is off. The latest
+    /// assistant turn stays refused. A keyword in an older turn is still dropped.
+    #[test]
+    fn older_thinking_with_a_learned_symbol_or_secret_is_dropped() {
+        let symbol = "zephyrbuf";
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        let keyword = "qvark";
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("use {keyword}"), "signature": "sig-keyword"},
+                    {"type": "thinking", "thinking": format!("see {symbol}"), "signature": "sig-learned"},
+                    {"type": "text", "text": "done"}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("use {secret}"), "signature": "sig-secret"}
+                ]},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+
+        let mut off = engine_with_thinking_terms(false);
+        let err = off.redact_bytes(&bytes).unwrap_err().to_string();
+        assert!(err.contains("refused"), "{err}");
+        assert!(err.contains("thinking"), "{err}");
+        assert!(!err.contains(keyword), "{err}");
+        assert!(!err.contains(symbol), "{err}");
+        assert!(!err.contains(secret), "{err}");
+        assert_eq!(off.dropped_thinking(), 0);
+
+        let mut on = engine_with_thinking_terms(true);
+        let (out, _) = on.redact_bytes(&bytes).unwrap();
+        assert_eq!(on.dropped_thinking(), 3);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(keyword), "{text}");
+        assert!(!text.contains(symbol), "{text}");
+        assert!(!text.contains(secret), "{text}");
+        assert!(!text.contains("sig-keyword"), "{text}");
+        assert!(!text.contains("sig-learned"), "{text}");
+        assert!(!text.contains("sig-secret"), "{text}");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let kept = value["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["type"], "text");
+        assert_eq!(kept[0]["text"], "done");
+        let emptied = value["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(emptied.len(), 1);
+        assert_eq!(emptied[0]["type"], "text");
+        assert_eq!(emptied[0]["text"], "");
+
+        let latest = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("see {symbol}"), "signature": "sig-old"},
+                    {"type": "text", "text": "done"}
+                ]},
+                {"role": "user", "content": "next"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("again {symbol}"), "signature": "sig-new"},
+                    {"type": "text", "text": "still"}
+                ]}
+            ]
+        });
+        let mut latest_engine = engine_with_thinking_terms(true);
+        let err = latest_engine
+            .redact_bytes(&serde_json::to_vec(&latest).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(latest_engine.dropped_thinking(), 1);
+        assert!(err.contains("messages.3.content.0.thinking"), "{err}");
+        assert!(!err.contains("messages.1.content.0.thinking"), "{err}");
+        assert!(!err.contains(symbol), "{err}");
     }
 
     fn tool_token_ok(name: &str) -> bool {
