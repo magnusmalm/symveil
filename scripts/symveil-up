@@ -172,7 +172,7 @@ PY
 }
 
 # Called from the EXIT trap via cleanup. ShellCheck does not treat trap as a call.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 remove_own_session() {
   [ -n "${state:-}" ] && [ -f "$state/session.json" ] || return 0
   owner=$(session_field "$state/session.json" up_pid 2>/dev/null || true)
