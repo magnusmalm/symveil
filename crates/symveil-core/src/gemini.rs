@@ -896,15 +896,15 @@ fn seal_number(engine: &mut Engine, value: Option<&Value>, path: &str) -> Result
 }
 
 fn seal_text(engine: &mut Engine, text: &str, path: &str) -> Result<()> {
-    if engine.contains_configured_term(text) {
-        bail!("refused: 1 non-text field(s) contain a configured term ({path})");
+    if let Some(kind) = engine.configured_term_kind(text) {
+        bail!("{}", field_refusal(path, &kind));
     }
     Ok(())
 }
 
 fn seal_immutable(engine: &mut Engine, text: &str, path: &str) -> Result<()> {
-    if engine.contains_immutable_secret(text) {
-        bail!("refused: 1 non-text field(s) contain a configured term ({path})");
+    if let Some(kind) = engine.immutable_secret_kind(text) {
+        bail!("{}", field_refusal(path, &kind));
     }
     Ok(())
 }
@@ -912,10 +912,18 @@ fn seal_immutable(engine: &mut Engine, text: &str, path: &str) -> Result<()> {
 /// Object keys are identifier slots. A builtin secret that is the whole key
 /// refuses. The key text is not copied into the error.
 fn refuse_key(engine: &mut Engine, key: &str, parent: &str) -> Result<()> {
-    if engine.contains_configured_term(key) {
-        bail!("refused: 1 non-text field(s) contain a configured term ({parent}.key)");
+    if let Some(kind) = engine.configured_term_kind(key) {
+        bail!("{}", field_refusal(&format!("{parent}.key"), &kind));
     }
     Ok(())
+}
+
+fn field_refusal(path: &str, kind: &str) -> String {
+    let line = format!(
+        "refused: 1 non-text field(s) contain a configured term ({path}: not a thinking field; {kind})"
+    );
+    tracing::warn!(refusal = %line, "configured term refused");
+    line
 }
 
 fn expect_bool(value: Option<&Value>, path: &str) -> Result<()> {
