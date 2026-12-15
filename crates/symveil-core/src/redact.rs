@@ -168,6 +168,125 @@ fn is_mcp_free_text(segs: &[&str]) -> bool {
     segs.contains(&"mcp_servers") && !is_mcp_identifier(segs)
 }
 
+/// Claude Code fields whose bytes are generated, not prose. A stored vault
+/// term is ignored only when the whole value has one of these shapes.
+#[derive(Clone, Copy)]
+enum StructuralFormat {
+    UserId,
+    EditType,
+}
+
+fn structural_format(path: &str) -> Option<StructuralFormat> {
+    if path == "metadata.user_id" {
+        return Some(StructuralFormat::UserId);
+    }
+    let segs: Vec<&str> = path.split('.').filter(|seg| !seg.is_empty()).collect();
+    if segs.len() == 4
+        && segs[0] == "context_management"
+        && segs[1] == "edits"
+        && segs[2].bytes().all(|byte| byte.is_ascii_digit())
+        && segs[3] == "type"
+    {
+        return Some(StructuralFormat::EditType);
+    }
+    None
+}
+
+fn structural_format_ok(kind: StructuralFormat, text: &str) -> bool {
+    match kind {
+        StructuralFormat::UserId => user_id_ok(text),
+        StructuralFormat::EditType => edit_type_ok(text),
+    }
+}
+
+/// `user_<hex>_account_<uuid>_session_<uuid>`, or a JSON object string whose
+/// keys are only `device_id`, `account_uuid`, and `session_id`. Each value
+/// is hex, a UUID, or empty.
+fn user_id_ok(text: &str) -> bool {
+    legacy_user_id(text) || json_user_id(text)
+}
+
+fn legacy_user_id(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("user_") else {
+        return false;
+    };
+    let Some((hex, rest)) = split_marker(rest, "_account_") else {
+        return false;
+    };
+    if !is_hex(hex) {
+        return false;
+    }
+    let Some((account, session)) = split_marker(rest, "_session_") else {
+        return false;
+    };
+    is_uuid(account) && is_uuid(session)
+}
+
+fn json_user_id(text: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    if map.is_empty() {
+        return false;
+    }
+    map.iter().all(|(key, value)| {
+        matches!(key.as_str(), "device_id" | "account_uuid" | "session_id")
+            && value.as_str().is_some_and(hex_uuid_or_empty)
+    })
+}
+
+fn split_marker<'a>(text: &'a str, marker: &str) -> Option<(&'a str, &'a str)> {
+    let index = text.find(marker)?;
+    Some((&text[..index], &text[index + marker.len()..]))
+}
+
+fn is_hex(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_uuid(text: &str) -> bool {
+    let mut parts = text.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let lengths = [8, 4, 4, 4, 12];
+    if first.len() != lengths[0] || !first.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    for length in lengths.into_iter().skip(1) {
+        let Some(part) = parts.next() else {
+            return false;
+        };
+        if part.len() != length || !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+
+fn hex_uuid_or_empty(text: &str) -> bool {
+    text.is_empty() || is_hex(text) || is_uuid(text)
+}
+
+/// `^[a-z][a-z_]*_[0-9]{8}$`
+fn edit_type_ok(text: &str) -> bool {
+    let Some((head, tail)) = text.rsplit_once('_') else {
+        return false;
+    };
+    if tail.len() != 8 || !tail.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let mut chars = head.chars();
+    match chars.next() {
+        Some(ch) if ch.is_ascii_lowercase() => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_lowercase() || ch == '_')
+}
+
 fn is_unknown_top_level(segs: &[&str]) -> bool {
     let Some(root) = segs.first().copied() else {
         return false;
@@ -732,7 +851,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Older assistant thinking that already contains a configured term.
+    /// Older assistant thinking that the refusal check would reject.
     /// The latest assistant message is kept when it is the last message:
     /// dropping that turn's thinking is not allowed. The plaintext is removed
     /// here and is not forwarded.
@@ -790,8 +909,20 @@ impl Engine {
         let Some(text) = map.get("thinking").and_then(Value::as_str) else {
             return false;
         };
-        let text = text.to_string();
-        self.sealed_leak(&text)
+        // Same predicate as the refusal walk for this field. A learned symbol
+        // or a secret span refuses thinking, so it has to be dropped here too.
+        // `seal_policy` is what picks that predicate, so the two cannot drift.
+        self.would_refuse_sealed(text, seal_policy("messages.0.content.0.thinking"))
+    }
+
+    /// The check [`note_sealed`] uses. Thinking drop calls this with the
+    /// policy for a thinking path, so a block is removed exactly when that
+    /// field would be refused.
+    fn would_refuse_sealed(&mut self, text: &str, policy: SealPolicy) -> bool {
+        match policy {
+            SealPolicy::Identifier => self.sealed_identifier(text),
+            SealPolicy::Strict => self.sealed_strict(text),
+        }
     }
 
     /// Identifier slot: a keyword, a non-codename vault term, or a builtin
@@ -864,13 +995,51 @@ impl Engine {
     }
 
     fn note_sealed(&mut self, text: &str, path: &str, policy: SealPolicy) {
-        let hit = match policy {
-            SealPolicy::Identifier => self.sealed_identifier(text),
-            SealPolicy::Strict => self.sealed_strict(text),
+        let hit = if let Some(kind) = structural_format(path) {
+            self.sealed_structural(text, kind)
+        } else {
+            self.would_refuse_sealed(text, policy)
         };
         if hit {
             self.push_concealed(if path.is_empty() { "request" } else { path });
         }
+    }
+
+    /// `metadata.user_id` and `context_management.edits.N.type`.
+    ///
+    /// A stored vault term inside a well-formed value does not refuse the
+    /// request. The same term in any other shape still refuses. A keyword,
+    /// a learned symbol, a builtin secret that is the whole value, or a
+    /// secret-detector hit that is not itself a stored vault term still
+    /// refuses, including when the format matches.
+    fn sealed_structural(&mut self, text: &str, kind: StructuralFormat) -> bool {
+        let formatted = structural_format_ok(kind, text);
+        if crate::secrets::builtin_whole_key(text).is_some() {
+            return true;
+        }
+        let mut vault_hit = false;
+        for span in self.plan(text) {
+            if span.rule.as_deref() == Some("keyword") {
+                return true;
+            }
+            let matched = &text[span.start..span.end];
+            if learned_symbol_rule(span.rule.as_deref())
+                || learned_symbol_rule(self.vault.rule_of(matched))
+            {
+                return true;
+            }
+            // Codenames stay, as they do in every other sealed field. Any
+            // other stored category is the stale-vault match.
+            match self.vault.category_of(matched) {
+                Some(Category::Codename) | None => {
+                    if span.category == Category::Secret {
+                        return true;
+                    }
+                }
+                Some(_) => vault_hit = true,
+            }
+        }
+        vault_hit && !formatted
     }
 
     fn push_concealed(&mut self, path: &str) {
@@ -2543,6 +2712,142 @@ mod tests {
         assert!(!text.contains(term), "{text}");
     }
 
+    #[test]
+    fn a_vault_term_inside_a_well_formed_user_id_or_edit_type_is_not_refused() {
+        let term = "c0ffee";
+        let account = "11111111-1111-4111-8111-111111111111";
+        let session = "22222222-2222-4222-8222-222222222222";
+        let user_id = format!("user_{term}_account_{account}_session_{session}");
+        let mut vault = Vault::ephemeral();
+        vault
+            .assign(term, Category::Secret, Some("stale-literal".into()))
+            .unwrap();
+        vault
+            .assign("tool", Category::Secret, Some("stale-literal".into()))
+            .unwrap();
+        let mut engine = Engine::new(
+            vault,
+            &RedactSection {
+                internal_domains: Vec::new(),
+                ..RedactSection::default()
+            },
+        )
+        .unwrap();
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "metadata": {"user_id": user_id},
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}
+        });
+        let (out, _) = engine
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["metadata"]["user_id"], body["metadata"]["user_id"]);
+        assert_eq!(
+            value["context_management"]["edits"][0]["type"],
+            "clear_tool_uses_20250919"
+        );
+
+        let malformed_user = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "metadata": {"user_id": format!("note-{term}")}
+        });
+        let err = engine
+            .redact_bytes(&serde_json::to_vec(&malformed_user).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("metadata.user_id"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let malformed_type = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "context_management": {"edits": [{"type": "clear_tool_uses"}]}
+        });
+        let err = engine
+            .redact_bytes(&serde_json::to_vec(&malformed_type).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("context_management.edits.0.type"), "{err}");
+        assert!(!err.contains("tool"), "{err}");
+
+        let json_user =
+            format!(r#"{{"device_id":"{term}","account_uuid":"","session_id":"{session}"}}"#);
+        let json_body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "metadata": {"user_id": json_user}
+        });
+        let (out, _) = engine
+            .redact_bytes(&serde_json::to_vec(&json_body).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            value["metadata"]["user_id"],
+            json_body["metadata"]["user_id"]
+        );
+
+        let thinking = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "assistant",
+                "content": [{
+                    "type": "thinking",
+                    "thinking": format!("use {term}"),
+                    "signature": "c2ln"
+                }]
+            }]
+        });
+        let err = engine
+            .redact_bytes(&serde_json::to_vec(&thinking).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("thinking"), "{err}");
+        assert!(!err.contains(term), "{err}");
+    }
+
+    #[test]
+    fn a_keyword_inside_a_well_formed_user_id_or_edit_type_is_refused() {
+        let mut engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec!["account".into(), "clear".into()],
+            ..RedactSection::default()
+        });
+        let user_id = "user_aa_account_11111111-1111-4111-8111-111111111111_session_22222222-2222-4222-8222-222222222222";
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "metadata": {"user_id": user_id}
+        });
+        let err = engine
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("metadata.user_id"), "{err}");
+        assert!(!err.contains("account"), "{err}");
+
+        let edit = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}
+        });
+        let err = engine
+            .redact_bytes(&serde_json::to_vec(&edit).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("context_management.edits.0.type"), "{err}");
+        assert!(!err.contains("clear"), "{err}");
+    }
+
     /// Empty vault. A credential that has never been stored still refuses in
     /// immutable free text, and the bytes of that field are not rewritten.
     #[test]
@@ -2920,6 +3225,159 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0]["type"], "text");
         assert!(!String::from_utf8(out).unwrap().contains(term));
+    }
+
+    fn engine_with_thinking_terms(drop_poisoned_thinking: bool) -> Engine {
+        let mut vault = Vault::ephemeral();
+        vault
+            .assign(
+                "zephyrvaultterm",
+                Category::Secret,
+                Some("vault-literal".into()),
+            )
+            .unwrap();
+        vault
+            .assign("zephyrcode", Category::Codename, Some("code-name".into()))
+            .unwrap();
+        Engine::new(
+            vault,
+            &RedactSection {
+                internal_domains: Vec::new(),
+                keyword_terms: vec!["qvark".into()],
+                secrets: vec![SecretRule {
+                    name: "learned-symbol-zephyrbuf".into(),
+                    regex: r"\bzephyrbuf\b".into(),
+                    action: None,
+                }],
+                drop_poisoned_thinking,
+                ..RedactSection::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// The drop check and the refusal check for thinking text are one predicate.
+    /// A learned symbol or a secret span has to count for both.
+    #[test]
+    fn thinking_drop_predicate_matches_the_refusal_predicate() {
+        let paths = [
+            "messages.0.content.0.thinking",
+            "messages.1.content.1.thinking",
+            "messages.3.content.0.thinking",
+        ];
+        for path in paths {
+            assert!(matches!(seal_policy(path), SealPolicy::Strict), "{path}");
+        }
+        let samples = [
+            ("keyword", "use qvark here", true),
+            ("vault", "see zephyrvaultterm", true),
+            ("learned", "see zephyrbuf", true),
+            ("secret", "use AKIAIOSFODNN7EXAMPLE", true),
+            ("codename", "see zephyrcode", false),
+            ("plain", "ordinary note", false),
+            ("empty", "", false),
+        ];
+        for (label, text, expect) in samples {
+            let mut engine = engine_with_thinking_terms(true);
+            let block = serde_json::json!({
+                "type": "thinking",
+                "thinking": text,
+                "signature": "sig"
+            });
+            let dropped = engine.poisoned_thinking_block(&block);
+            assert_eq!(dropped, expect, "{label}");
+            for path in paths {
+                engine.concealed_paths.clear();
+                engine.note_sealed(text, path, seal_policy(path));
+                let refused = !engine.concealed_paths.is_empty();
+                assert_eq!(dropped, refused, "{label} {path}");
+            }
+        }
+        let mut engine = engine_with_thinking_terms(true);
+        let prose = serde_json::json!({"type": "text", "text": "use qvark here"});
+        assert!(!engine.poisoned_thinking_block(&prose));
+    }
+
+    /// An older thinking block that holds a learned symbol or a builtin secret
+    /// is dropped when the switch is on, and refused when it is off. The latest
+    /// assistant turn stays refused. A keyword in an older turn is still dropped.
+    #[test]
+    fn older_thinking_with_a_learned_symbol_or_secret_is_dropped() {
+        let symbol = "zephyrbuf";
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        let keyword = "qvark";
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("use {keyword}"), "signature": "sig-keyword"},
+                    {"type": "thinking", "thinking": format!("see {symbol}"), "signature": "sig-learned"},
+                    {"type": "text", "text": "done"}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("use {secret}"), "signature": "sig-secret"}
+                ]},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+
+        let mut off = engine_with_thinking_terms(false);
+        let err = off.redact_bytes(&bytes).unwrap_err().to_string();
+        assert!(err.contains("refused"), "{err}");
+        assert!(err.contains("thinking"), "{err}");
+        assert!(!err.contains(keyword), "{err}");
+        assert!(!err.contains(symbol), "{err}");
+        assert!(!err.contains(secret), "{err}");
+        assert_eq!(off.dropped_thinking(), 0);
+
+        let mut on = engine_with_thinking_terms(true);
+        let (out, _) = on.redact_bytes(&bytes).unwrap();
+        assert_eq!(on.dropped_thinking(), 3);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(keyword), "{text}");
+        assert!(!text.contains(symbol), "{text}");
+        assert!(!text.contains(secret), "{text}");
+        assert!(!text.contains("sig-keyword"), "{text}");
+        assert!(!text.contains("sig-learned"), "{text}");
+        assert!(!text.contains("sig-secret"), "{text}");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let kept = value["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["type"], "text");
+        assert_eq!(kept[0]["text"], "done");
+        let emptied = value["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(emptied.len(), 1);
+        assert_eq!(emptied[0]["type"], "text");
+        assert_eq!(emptied[0]["text"], "");
+
+        let latest = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("see {symbol}"), "signature": "sig-old"},
+                    {"type": "text", "text": "done"}
+                ]},
+                {"role": "user", "content": "next"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("again {symbol}"), "signature": "sig-new"},
+                    {"type": "text", "text": "still"}
+                ]}
+            ]
+        });
+        let mut latest_engine = engine_with_thinking_terms(true);
+        let err = latest_engine
+            .redact_bytes(&serde_json::to_vec(&latest).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(latest_engine.dropped_thinking(), 1);
+        assert!(err.contains("messages.3.content.0.thinking"), "{err}");
+        assert!(!err.contains("messages.1.content.0.thinking"), "{err}");
+        assert!(!err.contains(symbol), "{err}");
     }
 
     fn tool_token_ok(name: &str) -> bool {
