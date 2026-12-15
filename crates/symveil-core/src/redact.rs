@@ -588,6 +588,106 @@ fn schema_child(key: &str, value: &Value) -> Node {
     }
 }
 
+enum JsonPass {
+    Done {
+        out: Vec<u8>,
+        hits: Vec<Hit>,
+        pre_dropped: usize,
+    },
+    Refused {
+        paths: Vec<String>,
+        snapshot: Value,
+        pre_dropped: usize,
+    },
+}
+
+struct ThinkingLoc {
+    message: usize,
+    block: usize,
+}
+
+fn refuse_concealed(paths: &[String]) -> Result<(Vec<u8>, Vec<Hit>)> {
+    let listed = paths.join(", ");
+    bail!(
+        "refused: {} non-text field(s) contain a configured term ({listed})",
+        paths.len()
+    )
+}
+
+/// `messages.N.content.M.thinking` on an assistant turn that is not the last
+/// message. The latest assistant turn stays protected.
+fn droppable_thinking_loc(path: &str, value: &Value) -> Option<ThinkingLoc> {
+    let mut segs = path.split('.');
+    if segs.next() != Some("messages") {
+        return None;
+    }
+    let message = segs.next()?.parse::<usize>().ok()?;
+    if segs.next() != Some("content") {
+        return None;
+    }
+    let block = segs.next()?.parse::<usize>().ok()?;
+    if segs.next() != Some("thinking") || segs.next().is_some() {
+        return None;
+    }
+    let messages = value.get("messages")?.as_array()?;
+    let item = messages.get(message)?;
+    if item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let last_assistant = messages
+        .iter()
+        .rposition(|message| message.get("role").and_then(Value::as_str) == Some("assistant"));
+    let protected = last_assistant.filter(|index| *index + 1 == messages.len());
+    if protected == Some(message) {
+        return None;
+    }
+    Some(ThinkingLoc { message, block })
+}
+
+fn prune_thinking_locs(value: &mut Value, locs: &[ThinkingLoc]) -> usize {
+    let mut by_message: HashMap<usize, Vec<usize>> = HashMap::new();
+    for loc in locs {
+        by_message.entry(loc.message).or_default().push(loc.block);
+    }
+    let Some(messages) = value.get_mut("messages").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for (index, blocks) in by_message {
+        let Some(message) = messages.get_mut(index) else {
+            continue;
+        };
+        removed += remove_thinking_indices(message, &blocks);
+    }
+    removed
+}
+
+fn remove_thinking_indices(message: &mut Value, indices: &[usize]) -> usize {
+    let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut remove = indices.to_vec();
+    remove.sort_unstable();
+    remove.dedup();
+    let mut removed = 0;
+    for index in remove.into_iter().rev() {
+        let thinking = blocks
+            .get(index)
+            .and_then(Value::as_object)
+            .and_then(|block| block.get("type"))
+            .and_then(Value::as_str)
+            == Some("thinking");
+        if thinking {
+            blocks.remove(index);
+            removed += 1;
+        }
+    }
+    if blocks.is_empty() && removed > 0 {
+        blocks.push(serde_json::json!({"type": "text", "text": ""}));
+    }
+    removed
+}
+
 pub struct Engine {
     vault: Vault,
     maskers: Vec<Box<dyn Masker>>,
@@ -727,38 +827,59 @@ impl Engine {
         if body.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        if let Ok(mut value) = serde_json::from_slice::<Value>(body) {
-            self.dropped_thinking = self.drop_older_poisoned_thinking(&mut value);
-            if self.dropped_thinking > 0 {
-                tracing::warn!(
-                    dropped = self.dropped_thinking,
-                    "removed thinking blocks from older assistant turns that contained a configured term"
-                );
-            }
-            // A document with no block action cannot produce a block hit, so
-            // the extra plan() of every string only duplicates the walk below.
-            if self.any_block_action() {
-                let mut blocks = Vec::new();
-                self.collect_blocks(&value, &mut blocks);
-                if !blocks.is_empty() {
-                    return Ok((body.to_vec(), blocks));
+        if serde_json::from_slice::<Value>(body).is_ok() {
+            // The pre-walk drop cannot see a term this same request stores
+            // while redacting an earlier field. A later thinking block is then
+            // refused. When every refusal is an older assistant thinking path,
+            // those blocks are removed from the unredacted body and the walk
+            // runs again from the vault as it was before the failed pass.
+            let mut working = body.to_vec();
+            for _ in 0..32 {
+                let checkpoint = self.vault.checkpoint();
+                match self.redact_json_pass(&working)? {
+                    JsonPass::Done {
+                        out,
+                        hits,
+                        pre_dropped,
+                    } => {
+                        self.dropped_thinking += pre_dropped;
+                        return Ok((out, hits));
+                    }
+                    JsonPass::Refused {
+                        paths,
+                        mut snapshot,
+                        pre_dropped,
+                    } => {
+                        let droppable = self.drop_poisoned_thinking
+                            && paths
+                                .iter()
+                                .all(|path| droppable_thinking_loc(path, &snapshot).is_some());
+                        if !droppable {
+                            self.dropped_thinking += pre_dropped;
+                            return refuse_concealed(&paths);
+                        }
+                        let locs: Vec<ThinkingLoc> = paths
+                            .iter()
+                            .filter_map(|path| droppable_thinking_loc(path, &snapshot))
+                            .collect();
+                        let removed = prune_thinking_locs(&mut snapshot, &locs);
+                        if removed == 0 {
+                            self.dropped_thinking += pre_dropped;
+                            return refuse_concealed(&paths);
+                        }
+                        self.vault.restore(checkpoint);
+                        self.binary_notes.clear();
+                        self.concealed_paths.clear();
+                        self.dropped_thinking += pre_dropped + removed;
+                        tracing::warn!(
+                            dropped = removed,
+                            "removed thinking blocks from older assistant turns that contained a configured term"
+                        );
+                        working = serde_json::to_vec(&snapshot)?;
+                    }
                 }
             }
-            let mut hits = Vec::new();
-            let root = match &value {
-                Value::Object(map) if is_api_body(map) => Node::Request,
-                _ => Node::Fragment,
-            };
-            self.redact_value(&mut value, &mut hits, root, "")?;
-            if !self.concealed_paths.is_empty() {
-                let paths = self.concealed_paths.join(", ");
-                bail!(
-                    "refused: {} non-text field(s) contain a configured term ({paths})",
-                    self.concealed_paths.len()
-                );
-            }
-            let out = serde_json::to_vec(&value)?;
-            return Ok((out, hits));
+            bail!("refused: thinking drop did not settle");
         }
         let text = String::from_utf8_lossy(body);
         let (redacted, hits) = self.redact_str(&text)?;
@@ -766,6 +887,55 @@ impl Engine {
             return Ok((body.to_vec(), hits));
         }
         Ok((redacted.into_bytes(), hits))
+    }
+
+    /// One walk of a JSON body. `snapshot` is the body after the pre-walk drop
+    /// and before any placeholder is written, so a later prune uses the same
+    /// indexes as the refusal paths.
+    fn redact_json_pass(&mut self, body: &[u8]) -> Result<JsonPass> {
+        self.binary_notes.clear();
+        self.concealed_paths.clear();
+        let mut value: Value = serde_json::from_slice(body)?;
+        let pre_dropped = self.drop_older_poisoned_thinking(&mut value);
+        if pre_dropped > 0 {
+            tracing::warn!(
+                dropped = pre_dropped,
+                "removed thinking blocks from older assistant turns that contained a configured term"
+            );
+        }
+        let snapshot = value.clone();
+        // A document with no block action cannot produce a block hit, so
+        // the extra plan() of every string only duplicates the walk below.
+        if self.any_block_action() {
+            let mut blocks = Vec::new();
+            self.collect_blocks(&value, &mut blocks);
+            if !blocks.is_empty() {
+                return Ok(JsonPass::Done {
+                    out: body.to_vec(),
+                    hits: blocks,
+                    pre_dropped,
+                });
+            }
+        }
+        let mut hits = Vec::new();
+        let root = match &value {
+            Value::Object(map) if is_api_body(map) => Node::Request,
+            _ => Node::Fragment,
+        };
+        self.redact_value(&mut value, &mut hits, root, "")?;
+        if !self.concealed_paths.is_empty() {
+            return Ok(JsonPass::Refused {
+                paths: std::mem::take(&mut self.concealed_paths),
+                snapshot,
+                pre_dropped,
+            });
+        }
+        let out = serde_json::to_vec(&value)?;
+        Ok(JsonPass::Done {
+            out,
+            hits,
+            pre_dropped,
+        })
     }
 
     pub fn restore_str(&self, text: &str) -> String {
@@ -3385,6 +3555,53 @@ mod tests {
             && name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    }
+
+    /// An email is not a sealed hit until an earlier field in the same request
+    /// stores it. The drop runs before that store, so the older thinking block
+    /// used to be refused instead of removed.
+    #[test]
+    fn a_term_vaulted_mid_request_drops_later_thinking() {
+        let term = "ada@example.com";
+        let signature = "sig-midvault";
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 16,
+            "messages": [
+                {"role": "user", "content": format!("mail {term} please")},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("note {term}"), "signature": signature},
+                    {"type": "text", "text": "done"}
+                ]},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let mut off = engine(RedactSection {
+            internal_domains: Vec::new(),
+            drop_poisoned_thinking: false,
+            ..RedactSection::default()
+        });
+        let err = off.redact_bytes(&bytes).unwrap_err().to_string();
+        assert!(err.contains("messages.1.content.0.thinking"), "{err}");
+        assert!(err.contains("refused"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let mut on = engine(RedactSection {
+            internal_domains: Vec::new(),
+            drop_poisoned_thinking: true,
+            ..RedactSection::default()
+        });
+        let (out, _) = on.redact_bytes(&bytes).unwrap();
+        assert!(on.dropped_thinking() >= 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(term), "{text}");
+        assert!(!text.contains(signature), "{text}");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let kept = value["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["type"], "text");
+        assert_eq!(kept[0]["text"], "done");
     }
 
     #[test]

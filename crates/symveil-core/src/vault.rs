@@ -61,6 +61,13 @@ struct VaultFile {
     entries: Vec<Entry>,
 }
 
+/// Entries and the dirty bit, so a refused redact pass can be discarded.
+pub(crate) struct VaultCheckpoint {
+    entries: BTreeMap<String, Entry>,
+    reverse: HashMap<String, String>,
+    dirty: bool,
+}
+
 pub struct Vault {
     path: Option<PathBuf>,
     /// Stable id stored in the vault header. The keychain account is this id,
@@ -191,6 +198,20 @@ impl Vault {
         perms::write_atomic_private(&path, &sealed)?;
         self.dirty = false;
         Ok(())
+    }
+
+    pub(crate) fn checkpoint(&self) -> VaultCheckpoint {
+        VaultCheckpoint {
+            entries: self.entries.clone(),
+            reverse: self.reverse.clone(),
+            dirty: self.dirty,
+        }
+    }
+
+    pub(crate) fn restore(&mut self, checkpoint: VaultCheckpoint) {
+        self.entries = checkpoint.entries;
+        self.reverse = checkpoint.reverse;
+        self.dirty = checkpoint.dirty;
     }
 
     pub fn assign(
