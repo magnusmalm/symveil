@@ -2585,3 +2585,240 @@ fn keywords_are_masked_upstream_when_no_vault_exists() {
     let _ = std::fs::remove_dir_all(&project);
     let _ = std::fs::remove_dir_all(&state);
 }
+
+fn pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn a_stale_session_record_is_replaced_and_removed_on_exit() {
+    let project = temp_dir("up-stale-project");
+    let state = temp_dir("up-stale-state").canonicalize().unwrap();
+    let capture = temp_dir("up-stale-capture");
+    std::fs::write(state.join("keywords.txt"), format!("{TERM}\n")).unwrap();
+    std::fs::write(
+        state.join("session.json"),
+        r#"{"up_pid":99999991,"proxy_pid":99999992,"client_pid":99999993,"client_tty":"","port":1,"started":"2020-01-01T00:00:00Z","state":"/nowhere"}"#,
+    )
+    .unwrap();
+    write_exe(
+        &capture.join("claude"),
+        "#!/bin/sh\nset -eu\nsleep 0.3\ncp \"${SYMVEIL_STATE}/session.json\" \"${CAPTURE}/session.json\"\nstat -c %a \"${SYMVEIL_STATE}/session.json\" > \"${CAPTURE}/mode\"\n",
+    );
+    let port = free_port().to_string();
+    let captured = run_up(
+        &project,
+        &[],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil")),
+            ("SYMVEIL_PORT", &port),
+            ("SYMVEIL_TEST_FILE_KEY", "1"),
+            ("CAPTURE", capture.to_str().unwrap()),
+            ("PATH", &path_with(&capture)),
+        ],
+    );
+    assert_eq!(captured.status, 0, "stderr:\n{}", captured.stderr);
+    let saved = std::fs::read_to_string(capture.join("session.json")).unwrap();
+    assert!(!saved.contains("99999992"), "{saved}");
+    assert!(saved.contains("\"proxy_pid\":"), "{saved}");
+    assert!(!saved.contains(TERM), "{saved}");
+    assert!(!saved.contains("launch"), "{saved}");
+    assert_eq!(
+        std::fs::read_to_string(capture.join("mode"))
+            .unwrap()
+            .trim(),
+        "600"
+    );
+    assert!(
+        !state.join("session.json").exists(),
+        "session record was left behind"
+    );
+    assert_term_hidden(&captured.stdout);
+    assert_term_hidden(&captured.stderr);
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&capture);
+}
+
+#[test]
+fn stop_signals_only_a_matching_cmdline_and_ignores_a_foreign_holder() {
+    let project = temp_dir("up-stop-project");
+    let state = temp_dir("up-stop-state").canonicalize().unwrap();
+    let bin = temp_dir("up-stop-bin");
+    write_exe(
+        &bin.join("symveil"),
+        "#!/bin/sh\ntrap 'printf term > \"$OUT/proxy-term\"; exit 0' TERM\nwhile :; do sleep 0.2; done\n",
+    );
+    let mut proxy = Command::new(bin.join("symveil"))
+        .arg("proxy")
+        .env("OUT", &bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut decoy = Command::new("sleep")
+        .arg("120")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let record = format!(
+        r#"{{"up_pid":0,"proxy_pid":{},"client_pid":{},"client_tty":"","port":1,"started":"2020-01-01T00:00:00Z","state":"{}"}}"#,
+        proxy.id(),
+        decoy.id(),
+        state.display()
+    );
+    std::fs::write(state.join("session.json"), record).unwrap();
+    let port = free_port().to_string();
+    let captured = run_up(
+        &project,
+        &["--stop", "--port", &port],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", "/bin/true"),
+        ],
+    );
+    assert_eq!(captured.status, 0, "stderr:\n{}", captured.stderr);
+    assert!(
+        bin.join("proxy-term").is_file(),
+        "matching proxy was not signalled"
+    );
+    assert!(pid_alive(decoy.id()), "unrelated pid was signalled");
+    let _ = decoy.kill();
+    let _ = decoy.wait();
+    let _ = proxy.wait();
+
+    let health = spawn_health(r#"{"status":"ok"}"#);
+    let foreign_port = health.port.to_string();
+    let mut sleeper = Command::new("sleep")
+        .arg("120")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::fs::write(
+        state.join("session.json"),
+        format!(
+            r#"{{"up_pid":0,"proxy_pid":{},"client_pid":0,"client_tty":"","port":{foreign_port},"started":"2020-01-01T00:00:00Z","state":"{}"}}"#,
+            sleeper.id(),
+            state.display()
+        ),
+    )
+    .unwrap();
+    let captured = run_up(
+        &project,
+        &["--stop", "--port", &foreign_port],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", "/bin/true"),
+        ],
+    );
+    assert_ne!(captured.status, 0, "stderr:\n{}", captured.stderr);
+    assert!(
+        captured.stderr.contains("Nothing was signalled"),
+        "{}",
+        captured.stderr
+    );
+    assert!(
+        pid_alive(sleeper.id()),
+        "foreign holder path signalled a pid"
+    );
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&bin);
+}
+
+#[test]
+fn takeover_without_a_tty_or_yes_refuses() {
+    let project = temp_dir("up-takeover-project");
+    let state = temp_dir("up-takeover-state");
+    let captured = run_up(
+        &project,
+        &["--takeover"],
+        &[
+            ("SYMVEIL_STATE", state.to_str().unwrap()),
+            ("SYMVEIL_BIN", "/bin/true"),
+        ],
+    );
+    assert_ne!(captured.status, 0, "{}", captured.stderr);
+    assert!(captured.stderr.contains("--yes"), "{}", captured.stderr);
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn a_sighup_to_the_wrapper_stops_the_proxy() {
+    let project = temp_dir("up-hup-project");
+    let state = temp_dir("up-hup-state").canonicalize().unwrap();
+    let capture = temp_dir("up-hup-capture");
+    std::fs::write(state.join("keywords.txt"), format!("{TERM}\n")).unwrap();
+    write_exe(
+        &capture.join("claude"),
+        "#!/bin/sh\ntrap 'exit 0' TERM HUP\nsleep 60\n",
+    );
+    let port = free_port().to_string();
+    let mut child = Command::new(repo().join("scripts/symveil-up"))
+        .current_dir(&project)
+        .env_remove("SYMVEIL_PROXY")
+        .env("SYMVEIL_STATE", &state)
+        .env("SYMVEIL_BIN", env!("CARGO_BIN_EXE_symveil"))
+        .env("SYMVEIL_PORT", &port)
+        .env("SYMVEIL_TEST_FILE_KEY", "1")
+        .env("CAPTURE", &capture)
+        .env("PATH", path_with(&capture))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let session = state.join("session.json");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let proxy_pid = loop {
+        if session.is_file() {
+            let text = std::fs::read_to_string(&session).unwrap_or_default();
+            if let Some(rest) = text.split("\"proxy_pid\":").nth(1) {
+                let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                if let Ok(pid) = digits.parse::<u32>() {
+                    if pid > 0 {
+                        break pid;
+                    }
+                }
+            }
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("session record did not appear");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(pid_alive(proxy_pid));
+    let _ = Command::new("kill")
+        .args(["-HUP", &child.id().to_string()])
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pid_alive(proxy_pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !pid_alive(proxy_pid),
+        "proxy survived SIGHUP to the wrapper"
+    );
+    let _ = child.wait();
+    assert_term_hidden(&std::fs::read_to_string(&session).unwrap_or_default());
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&capture);
+}
