@@ -595,7 +595,7 @@ enum JsonPass {
         pre_dropped: usize,
     },
     Refused {
-        paths: Vec<String>,
+        paths: Vec<Concealed>,
         snapshot: Value,
         pre_dropped: usize,
     },
@@ -606,17 +606,96 @@ struct ThinkingLoc {
     block: usize,
 }
 
-fn refuse_concealed(paths: &[String]) -> Result<(Vec<u8>, Vec<Hit>)> {
-    let listed = paths.join(", ");
-    bail!(
+struct Concealed {
+    path: String,
+    /// Fixed label from code: `keyword`, `learned`, `secret`, `secret:<builtin>`,
+    /// or `vault:<category>`. Never the matched text.
+    kind: String,
+}
+
+fn refuse_concealed(
+    items: &[Concealed],
+    value: &Value,
+    drop_on: bool,
+) -> Result<(Vec<u8>, Vec<Hit>)> {
+    let mut hint = false;
+    let mut parts = Vec::with_capacity(items.len());
+    for item in items {
+        let reason = refusal_reason(&item.path, value, drop_on);
+        if reason == "drop off" {
+            hint = true;
+        }
+        parts.push(format!("{}: {reason}; {}", item.path, item.kind));
+    }
+    let listed = parts.join(", ");
+    let mut line = format!(
         "refused: {} non-text field(s) contain a configured term ({listed})",
-        paths.len()
-    )
+        items.len()
+    );
+    if hint {
+        line.push_str(
+            ". Set [redact] drop_poisoned_thinking = true in .symveil.toml to remove older assistant thinking",
+        );
+    }
+    tracing::warn!(refusal = %line, "configured term refused");
+    bail!(line);
+}
+
+/// Builtin detector ids only. A user rule name would identify the term, so
+/// those stay the generic `secret` label.
+fn secret_kind(rule: &str) -> String {
+    let builtin = crate::secrets::builtin_rule_names()
+        .into_iter()
+        .chain(crate::scan::NETWORK_RULES.iter().copied())
+        .any(|name| name == rule);
+    if builtin {
+        format!("secret:{rule}")
+    } else {
+        "secret".to_string()
+    }
+}
+
+fn refusal_reason(path: &str, value: &Value, drop_on: bool) -> &'static str {
+    match thinking_drop_class(path, value) {
+        ThinkingDrop::Protected => "latest assistant turn (not droppable)",
+        ThinkingDrop::Droppable(_) if !drop_on => "drop off",
+        ThinkingDrop::Droppable(_) | ThinkingDrop::NotThinking => "not a thinking field",
+    }
 }
 
 /// `messages.N.content.M.thinking` on an assistant turn that is not the last
 /// message. The latest assistant turn stays protected.
-fn droppable_thinking_loc(path: &str, value: &Value) -> Option<ThinkingLoc> {
+enum ThinkingDrop {
+    Droppable(ThinkingLoc),
+    Protected,
+    NotThinking,
+}
+
+fn thinking_drop_class(path: &str, value: &Value) -> ThinkingDrop {
+    let Some(loc) = thinking_field_loc(path) else {
+        return ThinkingDrop::NotThinking;
+    };
+    let Some(messages) = value.get("messages").and_then(Value::as_array) else {
+        return ThinkingDrop::NotThinking;
+    };
+    let Some(item) = messages.get(loc.message) else {
+        return ThinkingDrop::NotThinking;
+    };
+    if item.get("role").and_then(Value::as_str) != Some("assistant") {
+        return ThinkingDrop::NotThinking;
+    }
+    let last_assistant = messages
+        .iter()
+        .rposition(|message| message.get("role").and_then(Value::as_str) == Some("assistant"));
+    let protected = last_assistant.filter(|index| *index + 1 == messages.len());
+    if protected == Some(loc.message) {
+        ThinkingDrop::Protected
+    } else {
+        ThinkingDrop::Droppable(loc)
+    }
+}
+
+fn thinking_field_loc(path: &str) -> Option<ThinkingLoc> {
     let mut segs = path.split('.');
     if segs.next() != Some("messages") {
         return None;
@@ -629,19 +708,14 @@ fn droppable_thinking_loc(path: &str, value: &Value) -> Option<ThinkingLoc> {
     if segs.next() != Some("thinking") || segs.next().is_some() {
         return None;
     }
-    let messages = value.get("messages")?.as_array()?;
-    let item = messages.get(message)?;
-    if item.get("role").and_then(Value::as_str) != Some("assistant") {
-        return None;
-    }
-    let last_assistant = messages
-        .iter()
-        .rposition(|message| message.get("role").and_then(Value::as_str) == Some("assistant"));
-    let protected = last_assistant.filter(|index| *index + 1 == messages.len());
-    if protected == Some(message) {
-        return None;
-    }
     Some(ThinkingLoc { message, block })
+}
+
+fn droppable_thinking_loc(path: &str, value: &Value) -> Option<ThinkingLoc> {
+    match thinking_drop_class(path, value) {
+        ThinkingDrop::Droppable(loc) => Some(loc),
+        ThinkingDrop::Protected | ThinkingDrop::NotThinking => None,
+    }
 }
 
 fn prune_thinking_locs(value: &mut Value, locs: &[ThinkingLoc]) -> usize {
@@ -700,7 +774,7 @@ pub struct Engine {
     binary_notes: Vec<BinaryNote>,
     /// Field paths where a keyword or vault term sits in a value that is not
     /// redacted. The request is refused instead of forwarded.
-    concealed_paths: Vec<String>,
+    concealed_paths: Vec<Concealed>,
     /// When set, older assistant `thinking` blocks that contain a configured
     /// term are removed instead of refusing the request. The latest assistant
     /// turn is left alone: the API allows that omission only on earlier turns.
@@ -851,21 +925,29 @@ impl Engine {
                         pre_dropped,
                     } => {
                         let droppable = self.drop_poisoned_thinking
-                            && paths
-                                .iter()
-                                .all(|path| droppable_thinking_loc(path, &snapshot).is_some());
+                            && paths.iter().all(|item| {
+                                droppable_thinking_loc(&item.path, &snapshot).is_some()
+                            });
                         if !droppable {
                             self.dropped_thinking += pre_dropped;
-                            return refuse_concealed(&paths);
+                            return refuse_concealed(
+                                &paths,
+                                &snapshot,
+                                self.drop_poisoned_thinking,
+                            );
                         }
                         let locs: Vec<ThinkingLoc> = paths
                             .iter()
-                            .filter_map(|path| droppable_thinking_loc(path, &snapshot))
+                            .filter_map(|item| droppable_thinking_loc(&item.path, &snapshot))
                             .collect();
                         let removed = prune_thinking_locs(&mut snapshot, &locs);
                         if removed == 0 {
                             self.dropped_thinking += pre_dropped;
-                            return refuse_concealed(&paths);
+                            return refuse_concealed(
+                                &paths,
+                                &snapshot,
+                                self.drop_poisoned_thinking,
+                            );
                         }
                         self.vault.restore(checkpoint);
                         self.binary_notes.clear();
@@ -1102,62 +1184,82 @@ impl Engine {
         self.sealed_identifier(text)
     }
 
-    /// Immutable free text that cannot be rewritten. Any secret-detector hit
-    /// or learned symbol refuses, including a term that is not in the vault yet.
-    pub(crate) fn contains_immutable_secret(&mut self, text: &str) -> bool {
-        self.sealed_strict(text)
-    }
-
     fn sealed_identifier(&mut self, text: &str) -> bool {
-        self.sealed_leak(text) || crate::secrets::builtin_whole_key(text).is_some()
+        self.identifier_refusal_kind(text).is_some()
     }
 
     fn sealed_strict(&mut self, text: &str) -> bool {
-        if text.is_empty() {
-            return false;
-        }
-        if crate::secrets::builtin_whole_key(text).is_some() {
-            return true;
-        }
-        self.plan(text).iter().any(|span| {
-            if span.rule.as_deref() == Some("keyword") || span.category == Category::Secret {
-                return true;
-            }
-            let matched = &text[span.start..span.end];
-            if learned_symbol_rule(span.rule.as_deref())
-                || learned_symbol_rule(self.vault.rule_of(matched))
-            {
-                return true;
-            }
-            match self.vault.category_of(matched) {
-                Some(Category::Codename) | None => false,
-                Some(_) => true,
-            }
-        })
+        self.strict_refusal_kind(text).is_some()
     }
 
-    fn sealed_leak(&mut self, text: &str) -> bool {
+    /// Kind label for a strict refusal. Names come from code, not from the text.
+    fn strict_refusal_kind(&mut self, text: &str) -> Option<String> {
         if text.is_empty() {
-            return false;
+            return None;
         }
-        self.plan(text).iter().any(|span| {
+        if let Some(hit) = crate::secrets::builtin_whole_key(text) {
+            return Some(secret_kind(&hit.rule));
+        }
+        for span in self.plan(text) {
+            if let Some(kind) = self.span_strict_kind(text, &span) {
+                return Some(kind);
+            }
+        }
+        None
+    }
+
+    fn span_strict_kind(&self, text: &str, span: &Span) -> Option<String> {
+        let matched = &text[span.start..span.end];
+        if span.rule.as_deref() == Some("keyword") {
+            return Some("keyword".to_string());
+        }
+        if learned_symbol_rule(span.rule.as_deref())
+            || learned_symbol_rule(self.vault.rule_of(matched))
+        {
+            return Some("learned".to_string());
+        }
+        if span.category == Category::Secret {
+            return Some(secret_kind(span.rule.as_deref().unwrap_or("")));
+        }
+        match self.vault.category_of(matched) {
+            Some(Category::Codename) | None => None,
+            Some(category) => Some(format!("vault:{}", category.as_str())),
+        }
+    }
+
+    fn identifier_refusal_kind(&mut self, text: &str) -> Option<String> {
+        if text.is_empty() {
+            return None;
+        }
+        if let Some(hit) = crate::secrets::builtin_whole_key(text) {
+            return Some(secret_kind(&hit.rule));
+        }
+        // Learned symbols that equal protocol tokens stay in identifier slots.
+        // A keyword or any other vault term is refused.
+        for span in self.plan(text) {
             if span.rule.as_deref() == Some("keyword") {
-                return true;
+                return Some("keyword".to_string());
             }
             let matched = &text[span.start..span.end];
-            // Learned symbols that equal protocol tokens are still skipped in
-            // structural fields. The protocol-token test covers that. A
-            // keyword or any other vault term is refused.
             if learned_symbol_rule(span.rule.as_deref())
                 || learned_symbol_rule(self.vault.rule_of(matched))
             {
-                return false;
+                continue;
             }
             match self.vault.category_of(matched) {
-                Some(Category::Codename) | None => false,
-                Some(_) => true,
+                Some(Category::Codename) | None => {}
+                Some(category) => return Some(format!("vault:{}", category.as_str())),
             }
-        })
+        }
+        None
+    }
+
+    pub(crate) fn configured_term_kind(&mut self, text: &str) -> Option<String> {
+        self.identifier_refusal_kind(text)
+    }
+
+    pub(crate) fn immutable_secret_kind(&mut self, text: &str) -> Option<String> {
+        self.strict_refusal_kind(text)
     }
 
     fn note_sealed_string(&mut self, text: &str, path: &str) {
@@ -1165,13 +1267,16 @@ impl Engine {
     }
 
     fn note_sealed(&mut self, text: &str, path: &str, policy: SealPolicy) {
-        let hit = if let Some(kind) = structural_format(path) {
-            self.sealed_structural(text, kind)
+        let kind = if let Some(format) = structural_format(path) {
+            self.structural_refusal_kind(text, format)
         } else {
-            self.would_refuse_sealed(text, policy)
+            match policy {
+                SealPolicy::Identifier => self.identifier_refusal_kind(text),
+                SealPolicy::Strict => self.strict_refusal_kind(text),
+            }
         };
-        if hit {
-            self.push_concealed(if path.is_empty() { "request" } else { path });
+        if let Some(kind) = kind {
+            self.push_concealed(if path.is_empty() { "request" } else { path }, kind);
         }
     }
 
@@ -1182,41 +1287,46 @@ impl Engine {
     /// a learned symbol, a builtin secret that is the whole value, or a
     /// secret-detector hit that is not itself a stored vault term still
     /// refuses, including when the format matches.
-    fn sealed_structural(&mut self, text: &str, kind: StructuralFormat) -> bool {
-        let formatted = structural_format_ok(kind, text);
-        if crate::secrets::builtin_whole_key(text).is_some() {
-            return true;
+    fn structural_refusal_kind(&mut self, text: &str, format: StructuralFormat) -> Option<String> {
+        let formatted = structural_format_ok(format, text);
+        if let Some(hit) = crate::secrets::builtin_whole_key(text) {
+            return Some(secret_kind(&hit.rule));
         }
-        let mut vault_hit = false;
+        let mut vault_kind = None;
         for span in self.plan(text) {
-            if span.rule.as_deref() == Some("keyword") {
-                return true;
-            }
             let matched = &text[span.start..span.end];
+            if span.rule.as_deref() == Some("keyword") {
+                return Some("keyword".to_string());
+            }
             if learned_symbol_rule(span.rule.as_deref())
                 || learned_symbol_rule(self.vault.rule_of(matched))
             {
-                return true;
+                return Some("learned".to_string());
             }
-            // Codenames stay, as they do in every other sealed field. Any
-            // other stored category is the stale-vault match.
             match self.vault.category_of(matched) {
                 Some(Category::Codename) | None => {
                     if span.category == Category::Secret {
-                        return true;
+                        return Some(secret_kind(span.rule.as_deref().unwrap_or("")));
                     }
                 }
-                Some(_) => vault_hit = true,
+                Some(category) => {
+                    vault_kind = Some(format!("vault:{}", category.as_str()));
+                }
             }
         }
-        vault_hit && !formatted
+        if formatted {
+            None
+        } else {
+            vault_kind
+        }
     }
 
-    fn push_concealed(&mut self, path: &str) {
+    fn push_concealed(&mut self, path: &str, kind: String) {
         let path = scrub_concealed_path(path);
-        if !self.concealed_paths.iter().any(|item| item == &path) {
-            self.concealed_paths.push(path);
+        if self.concealed_paths.iter().any(|item| item.path == path) {
+            return;
         }
+        self.concealed_paths.push(Concealed { path, kind });
     }
 
     fn collect_sealed(&mut self, value: &Value, path: &str) {
@@ -1340,8 +1450,8 @@ impl Engine {
             let child_kind = child_node(kind, &key, &child);
             let child_path = join_path(path, &key);
             let (redacted_key, key_hits) = if keep_keys {
-                if self.sealed_identifier(&key) {
-                    self.push_concealed(&join_path(path, &key));
+                if let Some(kind) = self.identifier_refusal_kind(&key) {
+                    self.push_concealed(&join_path(path, &key), kind);
                 }
                 (key.clone(), Vec::new())
             } else {
@@ -3602,6 +3712,236 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0]["type"], "text");
         assert_eq!(kept[0]["text"], "done");
+    }
+
+    #[test]
+    fn refusal_names_the_reason_and_kind_without_the_term() {
+        let term = "zephyrdropoffmarkerqq";
+        let term_len = term.chars().count().to_string();
+        let body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "done"},
+                    {"type": "thinking", "thinking": format!("see {term}"), "signature": "sig-dropoff"}
+                ]},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let mut off = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec![term.into()],
+            drop_poisoned_thinking: false,
+            ..RedactSection::default()
+        });
+        let err = off.redact_bytes(&bytes).unwrap_err().to_string();
+        // The proxy logs this suffix and returns it as the 400 body.
+        let logged = err
+            .strip_prefix("refused: ")
+            .expect("refusal prefix")
+            .to_string();
+        for text in [&err, &logged] {
+            assert!(text.contains("messages.1.content.1.thinking"), "{text}");
+            assert!(text.contains("drop off"), "{text}");
+            assert!(text.contains("keyword"), "{text}");
+            assert!(
+                text.contains("[redact] drop_poisoned_thinking = true"),
+                "{text}"
+            );
+            assert!(text.contains(".symveil.toml"), "{text}");
+            assert!(!text.contains(term), "{text}");
+            assert!(!text.contains(&term_len), "{text}");
+            assert!(!text.contains("@@sv:"), "{text}");
+        }
+
+        let latest = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("see {term}"), "signature": "sig-latest"}
+                ]}
+            ]
+        });
+        let mut latest_engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec![term.into()],
+            drop_poisoned_thinking: true,
+            ..RedactSection::default()
+        });
+        let err = latest_engine
+            .redact_bytes(&serde_json::to_vec(&latest).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("latest assistant turn (not droppable)"),
+            "{err}"
+        );
+        assert!(err.contains("keyword"), "{err}");
+        assert!(!err.contains("drop off"), "{err}");
+        assert!(!err.contains("drop_poisoned_thinking = true"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        let secret_body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": format!("use {secret}"), "signature": "sig-secret"}
+                ]},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        let mut secret_engine = engine(RedactSection {
+            internal_domains: Vec::new(),
+            drop_poisoned_thinking: false,
+            ..RedactSection::default()
+        });
+        let err = secret_engine
+            .redact_bytes(&serde_json::to_vec(&secret_body).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("drop off"), "{err}");
+        assert!(err.contains("secret:aws-access-key-id"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+        assert!(!err.contains(&secret.len().to_string()), "{err}");
+        if let Some(placeholder) = secret_engine.placeholder(secret) {
+            assert!(!err.contains(placeholder), "{err}");
+        }
+
+        let symbol = "zephyrbuf";
+        let mut learned = engine(RedactSection {
+            internal_domains: Vec::new(),
+            secrets: vec![SecretRule {
+                name: "learned-symbol-zephyrbuf".into(),
+                regex: r"\bzephyrbuf\b".into(),
+                action: None,
+            }],
+            drop_poisoned_thinking: false,
+            ..RedactSection::default()
+        });
+        let learned_body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": [{
+                    "type": "thinking",
+                    "thinking": format!("see {symbol}"),
+                    "signature": "sig-learned"
+                }]},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        let err = learned
+            .redact_bytes(&serde_json::to_vec(&learned_body).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("drop off"), "{err}");
+        assert!(err.contains("; learned)"), "{err}");
+        assert!(!err.contains("learned-symbol-zephyrbuf"), "{err}");
+        assert!(!err.contains(symbol), "{err}");
+
+        let mut named = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec![term.into()],
+            ..RedactSection::default()
+        });
+        let tool = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"name": term, "description": "runs things"}]
+        });
+        let err = named
+            .redact_bytes(&serde_json::to_vec(&tool).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tools.0.name"), "{err}");
+        assert!(err.contains("not a thinking field"), "{err}");
+        assert!(err.contains("keyword"), "{err}");
+        assert!(!err.contains(term), "{err}");
+
+        let mut user_rule = engine(RedactSection {
+            internal_domains: Vec::new(),
+            secrets: vec![SecretRule {
+                name: "widget-token".into(),
+                regex: "n0t-a-user-secret-value".into(),
+                action: None,
+            }],
+            ..RedactSection::default()
+        });
+        let custom = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "assistant",
+                "content": [{
+                    "type": "thinking",
+                    "thinking": "see n0t-a-user-secret-value",
+                    "signature": "sig-custom"
+                }]
+            }]
+        });
+        let err = user_rule
+            .redact_bytes(&serde_json::to_vec(&custom).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("latest assistant turn (not droppable)"),
+            "{err}"
+        );
+        assert!(err.contains("; secret)"), "{err}");
+        assert!(!err.contains("widget-token"), "{err}");
+        assert!(!err.contains("n0t-a-user-secret-value"), "{err}");
+
+        let mut vault = Vault::ephemeral();
+        vault
+            .assign(
+                "build.internal",
+                Category::Hostname,
+                Some("hostname".into()),
+            )
+            .unwrap();
+        let placeholder = vault.placeholder("build.internal").unwrap().to_string();
+        let mut host = Engine::new(
+            vault,
+            &RedactSection {
+                internal_domains: vec!["internal".into()],
+                drop_poisoned_thinking: false,
+                ..RedactSection::default()
+            },
+        )
+        .unwrap();
+        let host_body = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "user", "content": "continue"},
+                {"role": "assistant", "content": [{
+                    "type": "thinking",
+                    "thinking": "see build.internal",
+                    "signature": "sig-host"
+                }]},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        let err = host
+            .redact_bytes(&serde_json::to_vec(&host_body).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("drop off"), "{err}");
+        assert!(err.contains("vault:hostname"), "{err}");
+        assert!(err.contains("drop_poisoned_thinking = true"), "{err}");
+        assert!(!err.contains("build.internal"), "{err}");
+        assert!(!err.contains(&placeholder), "{err}");
+        assert!(!err.contains("14"), "{err}");
     }
 
     #[test]
