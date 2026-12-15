@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-15
 
 What is on `main` for this numbered release. Replace `Unreleased` with the date when a tag is cut. This tree does not sandbox the client, the tools that client runs, or any other process.
 
@@ -9,6 +9,8 @@ SymVeil is a local proxy. It masks secrets, listed names, and learned terms in a
 The proxy accepts Anthropic `/v1/messages`, OpenAI-compatible `/v1/*` chat and responses, and Gemini generateContent and code-assist routes. Upstream TLS offers X25519MLKEM768 first. Model routes require a per-launch token. `GET /health` stays open and reports the proxy pid and the state directory.
 
 Thinking text and other sealed fields are not rewritten. A term that would refuse thinking text refuses the request. With `drop_poisoned_thinking` on, those thinking blocks are removed from older assistant turns and are not forwarded. The latest assistant turn is still refused when it is the last message. The switch is off by default.
+
+The thinking drop now catches terms first stored in the vault during the same request (#63).
 
 The vault and the audit log stay in the state directory, outside the project. The vault is encrypted. `symveil vault list` prints the category, the rule, the length, and whether the rule is learned. It does not print the value, the placeholder, or a hash. Image, document, and file blocks are withheld by default.
 
