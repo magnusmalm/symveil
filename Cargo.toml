@@ -2,13 +2,22 @@
 members = [".", "crates/symveil-core", "crates/symveil-detect", "crates/symveil-learn"]
 resolver = "2"
 
-[package]
-name = "symveil"
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
-description = "Local secret-masking proxy between coding agents and cloud LLMs"
-publish = false
 license = "Apache-2.0"
+publish = false
+repository = "https://github.com/magnusmalm/symveil"
+
+[package]
+name = "symveil"
+version.workspace = true
+edition.workspace = true
+description = "Local secret-masking proxy between coding agents and cloud LLMs"
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 
 # src/plugins.rs and src/main.rs keep an inert `cfg(feature = "identifiers")`
 # hook. This tree does not declare that feature, so check-cfg stays quiet.
