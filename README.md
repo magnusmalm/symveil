@@ -79,6 +79,8 @@ cargo build --release
 
 The binary is `target/release/symveil`. The system allocator is the default. `cargo build --release --features mimalloc` links mimalloc instead. That feature stays off unless the build asks for it.
 
+A `v*` tag runs `.github/workflows/release.yml`. That workflow builds `symveil` for Linux x86_64, Linux aarch64, macOS Intel, and macOS Apple silicon, and it uploads each archive with a SHA-256 checksum. It does not open a GitHub Release, push a Homebrew formula, or publish a crate. The crates stay `publish = false`. See `RELEASING.md`.
+
 Mask a secret on stdin:
 
 ```bash

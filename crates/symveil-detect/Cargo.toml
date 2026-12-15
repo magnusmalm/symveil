@@ -1,10 +1,11 @@
 [package]
 name = "symveil-detect"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Offline secret-shape detection shared by the SymVeil proxy and learn"
-publish = false
-license = "Apache-2.0"
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 aho-corasick = "1.1"
