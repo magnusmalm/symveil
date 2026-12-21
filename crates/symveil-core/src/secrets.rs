@@ -184,6 +184,23 @@ mod tests {
         assert!(rules.iter().any(|item| item == rule), "{rules:?}");
     }
 
+    #[test]
+    fn anthropic_tool_call_ids_are_not_builtin_secrets() {
+        let ids = [
+            "toolu_01A09q90qw90lq917835lq9",
+            "toolu_01D7FLrfh4GYq7yT1ULFeyMV",
+            "srvtoolu_01HxbWnMRmbWyMfUtJKC45rA",
+            "mcptoolu_014Q35RayjACSWkSj4X2yov1",
+        ];
+        let mut engine = engine(false);
+        for id in ids {
+            let (out, hits) = engine.redact_str(id).unwrap();
+            assert_eq!(out, id, "{id}");
+            assert!(hits.is_empty(), "{id}");
+            assert!(crate::secrets::builtin_whole_key(id).is_none(), "{id}");
+        }
+    }
+
     fn legacy_openai() -> String {
         format!("sk-{}", "A".repeat(48))
     }
