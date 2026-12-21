@@ -174,6 +174,7 @@ fn is_mcp_free_text(segs: &[&str]) -> bool {
 enum StructuralFormat {
     UserId,
     EditType,
+    ToolCallId,
 }
 
 fn structural_format(path: &str) -> Option<StructuralFormat> {
@@ -189,6 +190,17 @@ fn structural_format(path: &str) -> Option<StructuralFormat> {
     {
         return Some(StructuralFormat::EditType);
     }
+    if segs.len() == 5
+        && segs[0] == "messages"
+        && !segs[1].is_empty()
+        && segs[1].bytes().all(|byte| byte.is_ascii_digit())
+        && segs[2] == "content"
+        && !segs[3].is_empty()
+        && segs[3].bytes().all(|byte| byte.is_ascii_digit())
+        && matches!(segs[4], "id" | "tool_use_id")
+    {
+        return Some(StructuralFormat::ToolCallId);
+    }
     None
 }
 
@@ -196,6 +208,7 @@ fn structural_format_ok(kind: StructuralFormat, text: &str) -> bool {
     match kind {
         StructuralFormat::UserId => user_id_ok(text),
         StructuralFormat::EditType => edit_type_ok(text),
+        StructuralFormat::ToolCallId => tool_call_id_ok(text),
     }
 }
 
@@ -269,6 +282,27 @@ fn is_uuid(text: &str) -> bool {
 
 fn hex_uuid_or_empty(text: &str) -> bool {
     text.is_empty() || is_hex(text) || is_uuid(text)
+}
+
+/// Anthropic server-generated tool-call ids.
+///
+/// Observed values are `toolu_`, `srvtoolu_`, or `mcptoolu_` plus 24 token
+/// characters (`01` and 22 more from `[A-Za-z0-9]`). Bedrock ids insert an
+/// extra `bdrk_` marker and stay inside `[A-Za-z0-9_-]`. The suffix floor
+/// rejects short placeholders such as `toolu_x`. The whole value stays at
+/// most 64 characters, matching the Messages API id charset.
+fn tool_call_id_ok(text: &str) -> bool {
+    let Some(rest) = ["mcptoolu_", "srvtoolu_", "toolu_"]
+        .into_iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    if rest.len() < 16 || text.len() > 64 {
+        return false;
+    }
+    rest.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 /// `^[a-z][a-z_]*_[0-9]{8}$`
@@ -1280,7 +1314,9 @@ impl Engine {
         }
     }
 
-    /// `metadata.user_id` and `context_management.edits.N.type`.
+    /// `metadata.user_id`, `context_management.edits.N.type`, and Anthropic
+    /// tool-call ids on `messages.N.content.M.id` and
+    /// `messages.N.content.M.tool_use_id`.
     ///
     /// A stored vault term inside a well-formed value does not refuse the
     /// request. The same term in any other shape still refuses. A keyword,
@@ -3126,6 +3162,155 @@ mod tests {
             .to_string();
         assert!(err.contains("context_management.edits.0.type"), "{err}");
         assert!(!err.contains("clear"), "{err}");
+    }
+
+    fn tool_call_body(id: &str, tool_use_id: &str) -> Value {
+        serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": [{
+                    "type": "tool_use",
+                    "id": id,
+                    "name": "Read",
+                    "input": {"path": "notes.txt"}
+                }]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": "ok"
+                }]}
+            ]
+        })
+    }
+
+    #[test]
+    fn a_vault_term_inside_a_well_formed_tool_call_id_is_not_refused() {
+        let secret = "c0ffee";
+        let other = "n0tfac0r";
+        let tool_id = format!("toolu_01{secret}A09q90qw90lq91");
+        let result_id = format!("srvtoolu_01{other}HxbWnMRmbWyM");
+        let mcp_id = "mcptoolu_014Q35RayjACSWkSj4X2yov1";
+        let mut vault = Vault::ephemeral();
+        vault
+            .assign(secret, Category::Secret, Some("stale-literal".into()))
+            .unwrap();
+        vault
+            .assign(other, Category::Identifier, Some("stale-literal".into()))
+            .unwrap();
+        let mut engine = Engine::new(
+            vault,
+            &RedactSection {
+                internal_domains: Vec::new(),
+                secrets: vec![SecretRule {
+                    name: "synthetic-marker".into(),
+                    regex: other.into(),
+                    action: None,
+                }],
+                ..RedactSection::default()
+            },
+        )
+        .unwrap();
+
+        let body = tool_call_body(&tool_id, &tool_id);
+        let (out, _) = engine
+            .redact_bytes(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["messages"][1]["content"][0]["id"], tool_id);
+        assert_eq!(value["messages"][2]["content"][0]["tool_use_id"], tool_id);
+
+        let other_body = tool_call_body(&result_id, mcp_id);
+        let (out, _) = engine
+            .redact_bytes(&serde_json::to_vec(&other_body).unwrap())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["messages"][1]["content"][0]["id"], result_id);
+        assert_eq!(value["messages"][2]["content"][0]["tool_use_id"], mcp_id);
+
+        let malformed_id = tool_call_body(&format!("toolu_{secret}"), &tool_id);
+        let err = engine
+            .redact_bytes(&serde_json::to_vec(&malformed_id).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("messages.1.content.0.id"), "{err}");
+        assert!(err.contains("vault:secret"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+
+        let malformed_result = tool_call_body(&tool_id, &format!("see {secret}"));
+        let err = engine
+            .redact_bytes(&serde_json::to_vec(&malformed_result).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("messages.2.content.0.tool_use_id"), "{err}");
+        assert!(err.contains("vault:secret"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+
+        let prose = serde_json::json!({
+            "model": "claude-test",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": format!("see {secret}")}]
+        });
+        let (out, _) = engine
+            .redact_bytes(&serde_json::to_vec(&prose).unwrap())
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(secret), "{text}");
+    }
+
+    #[test]
+    fn a_keyword_or_builtin_secret_in_a_tool_call_id_is_refused() {
+        let keyword = "c0ffee";
+        let mut keywords = engine(RedactSection {
+            internal_domains: Vec::new(),
+            keyword_terms: vec![keyword.into()],
+            ..RedactSection::default()
+        });
+        let keyword_id = format!("toolu_{keyword}A09q90qw90lq9178");
+        let keyword_body = tool_call_body(&keyword_id, &keyword_id);
+        let err = keywords
+            .redact_bytes(&serde_json::to_vec(&keyword_body).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("messages.1.content.0.id"), "{err}");
+        assert!(err.contains("messages.2.content.0.tool_use_id"), "{err}");
+        assert!(err.contains("keyword"), "{err}");
+        assert!(!err.contains(keyword), "{err}");
+
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        let mut fresh = engine(RedactSection {
+            internal_domains: Vec::new(),
+            ..RedactSection::default()
+        });
+        let builtin_body = tool_call_body(secret, secret);
+        let err = fresh
+            .redact_bytes(&serde_json::to_vec(&builtin_body).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("messages.1.content.0.id"), "{err}");
+        assert!(err.contains("messages.2.content.0.tool_use_id"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+
+        let symbol = "zephyrbuf";
+        let mut learned = engine(RedactSection {
+            internal_domains: Vec::new(),
+            secrets: vec![SecretRule {
+                name: "learned-symbol-zephyrbuf".into(),
+                regex: r"zephyrbuf".into(),
+                action: None,
+            }],
+            ..RedactSection::default()
+        });
+        let learned_id = format!("toolu_01{symbol}A09q90qw90lq");
+        let learned_body = tool_call_body(&learned_id, &learned_id);
+        let err = learned
+            .redact_bytes(&serde_json::to_vec(&learned_body).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("messages.1.content.0.id"), "{err}");
+        assert!(err.contains("learned"), "{err}");
+        assert!(!err.contains(symbol), "{err}");
     }
 
     /// Empty vault. A credential that has never been stored still refuses in
